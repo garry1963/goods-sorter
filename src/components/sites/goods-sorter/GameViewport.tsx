@@ -1,6 +1,7 @@
 "use client"
 
 import React, { useState, useRef, useCallback, useEffect } from "react";
+import { motion, LayoutGroup, useMotionValue } from "motion/react";
 import {
   RotateCcw,
   Shuffle,
@@ -415,6 +416,17 @@ export function GameViewport({
   );
   const [selectedSlot, setSelectedSlot] = useState<SelectedSlot | null>(null);
   const [dragOverSlot, setDragOverSlot] = useState<SelectedSlot | null>(null);
+  const [activeDrag, setActiveDrag] = useState<{
+    shelfIdx: number;
+    slotIdx: number;
+    item: GameItem;
+  } | null>(null);
+  const [recentLanding, setRecentLanding] = useState<{
+    itemId: string;
+    dx: number;
+    dy: number;
+  } | null>(null);
+  const [isPointerTracking, setIsPointerTracking] = useState(false);
   const [activePowerUp, setActivePowerUp] = useState<PowerUpType | null>(null);
   const [swapFirstSlot, setSwapFirstSlot] = useState<SelectedSlot | null>(null);
   const [earnedReward, setEarnedReward] = useState<Partial<PowerUpInventory> | null>(null);
@@ -431,6 +443,51 @@ export function GameViewport({
   const timeLeftRef = useRef(75);
   const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const matchFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const landingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragX = useMotionValue(0);
+  const dragY = useMotionValue(0);
+  const pointerDraftRef = useRef<{
+    shelfIdx: number;
+    slotIdx: number;
+    item: GameItem;
+    startX: number;
+    startY: number;
+    hasDragged: boolean;
+  } | null>(null);
+  const dragOverKeyRef = useRef<string | null>(null);
+  const activePowerUpRef = useRef<PowerUpType | null>(null);
+  const moveItemRef = useRef<
+    (fromShelf: number, fromSlot: number, toShelf: number, toSlot: number) => void
+  >(() => {});
+  const handleSlotTapRef = useRef<(shelfIdx: number, slotIdx: number) => void>(
+    () => {}
+  );
+
+  const cancelActiveDrag = useCallback(() => {
+    pointerDraftRef.current = null;
+    dragOverKeyRef.current = null;
+    setIsPointerTracking(false);
+    setActiveDrag(null);
+    setDragOverSlot(null);
+  }, []);
+
+  const triggerLandingOffset = useCallback((itemId: string, dx: number, dy: number) => {
+    if (landingTimerRef.current) {
+      clearTimeout(landingTimerRef.current);
+    }
+    setRecentLanding({ itemId, dx, dy });
+    landingTimerRef.current = setTimeout(() => {
+      setRecentLanding(null);
+    }, 380);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+      if (matchFlashTimerRef.current) clearTimeout(matchFlashTimerRef.current);
+      if (landingTimerRef.current) clearTimeout(landingTimerRef.current);
+    };
+  }, []);
 
   const showStatus = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -534,6 +591,7 @@ export function GameViewport({
       setTimeLeft(next);
       if (next <= 0) {
         clearInterval(interval);
+        cancelActiveDrag();
         setActivePowerUp(null);
         setSwapFirstSlot(null);
         setSelectedSlot(null);
@@ -544,7 +602,7 @@ export function GameViewport({
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [mode, gameState, generatorOpen, playSound]);
+  }, [mode, gameState, generatorOpen, playSound, cancelActiveDrag]);
 
   const startBoard = (
     nextMode: GameMode,
@@ -554,13 +612,14 @@ export function GameViewport({
     nextOffset = 0,
     timedDuration?: number
   ) => {
+    cancelActiveDrag();
+    setRecentLanding(null);
     setMode(nextMode);
     setLevel(nextLevel);
     setSeedOffset(nextOffset);
     setChallengeLabel(label);
     setShelves(generateCabinetFromSpec(spec));
     setSelectedSlot(null);
-    setDragOverSlot(null);
     setActivePowerUp(null);
     setSwapFirstSlot(null);
     setEarnedReward(null);
@@ -706,6 +765,7 @@ export function GameViewport({
         }
         setEarnedReward(reward);
 
+        cancelActiveDrag();
         setActivePowerUp(null);
         setSwapFirstSlot(null);
         setSelectedSlot(null);
@@ -729,6 +789,7 @@ export function GameViewport({
         shelf.front.every((slot) => slot !== null)
       );
       if (boardFull) {
+        cancelActiveDrag();
         setActivePowerUp(null);
         setSwapFirstSlot(null);
         setSelectedSlot(null);
@@ -740,6 +801,7 @@ export function GameViewport({
     [
       activeDateKey,
       activeWeekKey,
+      cancelActiveDrag,
       level,
       mode,
       onClaimLevelReward,
@@ -916,188 +978,337 @@ export function GameViewport({
     playSound("click");
   };
 
-  const applyMalletAt = (shelfIdx: number, slotIdx: number) => {
-    const targetItem = shelves[shelfIdx]?.front[slotIdx];
-    if (!targetItem) return;
-    if (!onUsePowerUp("mallet")) return;
+  const applyMalletAt = useCallback(
+    (shelfIdx: number, slotIdx: number) => {
+      const targetItem = shelves[shelfIdx]?.front[slotIdx];
+      if (!targetItem) return;
+      if (!onUsePowerUp("mallet")) return;
 
-    const nextShelves = cloneShelves(shelves);
-    let removedCount = 0;
-    let firstShelfId = nextShelves[shelfIdx].id;
+      const nextShelves = cloneShelves(shelves);
+      let removedCount = 0;
+      let firstShelfId = nextShelves[shelfIdx].id;
 
-    for (const shelf of nextShelves) {
-      for (let i = 0; i < shelf.front.length; i++) {
-        if (shelf.front[i]?.type === targetItem.type) {
-          shelf.front[i] = null;
-          removedCount++;
-          firstShelfId = shelf.id;
-        }
-      }
-      for (const layer of shelf.backLayers) {
-        for (let i = 0; i < layer.length; i++) {
-          if (layer[i]?.type === targetItem.type) {
-            layer[i] = null;
+      for (const shelf of nextShelves) {
+        for (let i = 0; i < shelf.front.length; i++) {
+          if (shelf.front[i]?.type === targetItem.type) {
+            shelf.front[i] = null;
             removedCount++;
+            firstShelfId = shelf.id;
+          }
+        }
+        for (const layer of shelf.backLayers) {
+          for (let i = 0; i < layer.length; i++) {
+            if (layer[i]?.type === targetItem.type) {
+              layer[i] = null;
+              removedCount++;
+            }
           }
         }
       }
-    }
 
-    pruneAndAdvanceShelves(nextShelves);
-    const setsCleared = Math.max(1, Math.round(removedCount / 3));
-    const earned = setsCleared * 300 + combo * 50;
+      pruneAndAdvanceShelves(nextShelves);
+      const setsCleared = Math.max(1, Math.round(removedCount / 3));
+      const earned = setsCleared * 300 + combo * 50;
 
-    setHistory([]);
-    setSelectedSlot(null);
-    setActivePowerUp(null);
-    setSwapFirstSlot(null);
-    setHintMove(null);
-    playSound("match");
-    flashShelfMatch(firstShelfId);
-    showStatus(`Mallet smashed all ${removedCount} ${targetItem.name}! +${earned} pts`);
-    finalizeBoardAfterMutation(nextShelves, score + earned, combo + 1);
-  };
-
-  const applySwapBetween = (first: SelectedSlot, second: SelectedSlot) => {
-    const itemA = shelves[first.shelfIdx]?.front[first.slotIdx];
-    const itemB = shelves[second.shelfIdx]?.front[second.slotIdx];
-    if (!itemA || !itemB) return;
-    if (!onUsePowerUp("swap")) return;
-
-    const nextShelves = cloneShelves(shelves);
-    nextShelves[first.shelfIdx].front[first.slotIdx] = { ...itemB };
-    nextShelves[second.shelfIdx].front[second.slotIdx] = { ...itemA };
-
-    let updatedScore = score;
-    let updatedCombo = combo;
-    let matchedShelves = 0;
-
-    const checkIndices = Array.from(new Set([first.shelfIdx, second.shelfIdx]));
-    for (const sIdx of checkIndices) {
-      if (isRowTripleMatched(nextShelves[sIdx].front)) {
-        matchedShelves++;
-        nextShelves[sIdx].front = [null, null, null];
-        const earned = 300 + updatedCombo * 50;
-        updatedScore += earned;
-        updatedCombo += 1;
-        flashShelfMatch(nextShelves[sIdx].id);
-      }
-    }
-
-    if (matchedShelves === 0) {
-      updatedCombo = 0;
-      playSound("place");
-      showStatus("Swapped items!");
-    } else {
+      setHistory([]);
+      setSelectedSlot(null);
+      setActivePowerUp(null);
+      setSwapFirstSlot(null);
+      setHintMove(null);
       playSound("match");
-      showStatus(`Swap matched ${matchedShelves} shelf! +${updatedScore - score} pts`);
-    }
+      flashShelfMatch(firstShelfId);
+      showStatus(`Mallet smashed all ${removedCount} ${targetItem.name}! +${earned} pts`);
+      finalizeBoardAfterMutation(nextShelves, score + earned, combo + 1);
+    },
+    [
+      combo,
+      finalizeBoardAfterMutation,
+      flashShelfMatch,
+      onUsePowerUp,
+      playSound,
+      score,
+      shelves,
+      showStatus,
+    ]
+  );
 
-    pruneAndAdvanceShelves(nextShelves);
-    setHistory([]);
-    setSelectedSlot(null);
-    setActivePowerUp(null);
-    setSwapFirstSlot(null);
-    setHintMove(null);
-    finalizeBoardAfterMutation(nextShelves, updatedScore, updatedCombo);
-  };
+  const applySwapBetween = useCallback(
+    (first: SelectedSlot, second: SelectedSlot) => {
+      const itemA = shelves[first.shelfIdx]?.front[first.slotIdx];
+      const itemB = shelves[second.shelfIdx]?.front[second.slotIdx];
+      if (!itemA || !itemB) return;
+      if (!onUsePowerUp("swap")) return;
 
-  const handleSlotTap = (shelfIdx: number, slotIdx: number) => {
-    if (gameState !== "playing") return;
-    const shelf = shelves[shelfIdx];
-    if (!shelf) return;
+      const nextShelves = cloneShelves(shelves);
+      nextShelves[first.shelfIdx].front[first.slotIdx] = { ...itemB };
+      nextShelves[second.shelfIdx].front[second.slotIdx] = { ...itemA };
 
-    const item = shelf.front[slotIdx];
+      let updatedScore = score;
+      let updatedCombo = combo;
+      let matchedShelves = 0;
 
-    if (activePowerUp === "mallet") {
+      const checkIndices = Array.from(new Set([first.shelfIdx, second.shelfIdx]));
+      for (const sIdx of checkIndices) {
+        if (isRowTripleMatched(nextShelves[sIdx].front)) {
+          matchedShelves++;
+          nextShelves[sIdx].front = [null, null, null];
+          const earned = 300 + updatedCombo * 50;
+          updatedScore += earned;
+          updatedCombo += 1;
+          flashShelfMatch(nextShelves[sIdx].id);
+        }
+      }
+
+      if (matchedShelves === 0) {
+        updatedCombo = 0;
+        playSound("place");
+        showStatus("Swapped items!");
+      } else {
+        playSound("match");
+        showStatus(`Swap matched ${matchedShelves} shelf! +${updatedScore - score} pts`);
+      }
+
+      pruneAndAdvanceShelves(nextShelves);
+      setHistory([]);
+      setSelectedSlot(null);
+      setActivePowerUp(null);
+      setSwapFirstSlot(null);
+      setHintMove(null);
+      finalizeBoardAfterMutation(nextShelves, updatedScore, updatedCombo);
+    },
+    [
+      combo,
+      finalizeBoardAfterMutation,
+      flashShelfMatch,
+      onUsePowerUp,
+      playSound,
+      score,
+      shelves,
+      showStatus,
+    ]
+  );
+
+  const handleSlotTap = useCallback(
+    (shelfIdx: number, slotIdx: number) => {
+      if (gameState !== "playing") return;
+      const shelf = shelves[shelfIdx];
+      if (!shelf) return;
+
+      const item = shelf.front[slotIdx];
+
+      if (activePowerUp === "mallet") {
+        if (item) {
+          applyMalletAt(shelfIdx, slotIdx);
+        } else {
+          showStatus("Tap any front item to smash all matching goods!");
+        }
+        return;
+      }
+
+      if (activePowerUp === "swap") {
+        if (!item) {
+          showStatus("Tap two front items to swap their places!");
+          return;
+        }
+        if (!swapFirstSlot) {
+          setSwapFirstSlot({ shelfIdx, slotIdx });
+          playSound("click");
+          return;
+        }
+        if (swapFirstSlot.shelfIdx === shelfIdx && swapFirstSlot.slotIdx === slotIdx) {
+          setSwapFirstSlot(null);
+          return;
+        }
+        applySwapBetween(swapFirstSlot, { shelfIdx, slotIdx });
+        return;
+      }
+
       if (item) {
-        applyMalletAt(shelfIdx, slotIdx);
-      } else {
-        showStatus("Tap any front item to smash all matching goods!");
-      }
-      return;
-    }
-
-    if (activePowerUp === "swap") {
-      if (!item) {
-        showStatus("Tap two front items to swap their places!");
+        // Tapping the already selected item deselects it; tapping another front item selects it
+        if (
+          selectedSlot &&
+          selectedSlot.shelfIdx === shelfIdx &&
+          selectedSlot.slotIdx === slotIdx
+        ) {
+          setSelectedSlot(null);
+        } else {
+          setSelectedSlot({ shelfIdx, slotIdx });
+          playSound("click");
+        }
         return;
       }
-      if (!swapFirstSlot) {
-        setSwapFirstSlot({ shelfIdx, slotIdx });
-        playSound("click");
+
+      // Tapping an empty slot while an item is selected moves the item there
+      if (selectedSlot) {
+        setRecentLanding(null);
+        moveItem(selectedSlot.shelfIdx, selectedSlot.slotIdx, shelfIdx, slotIdx);
+      }
+    },
+    [
+      activePowerUp,
+      applyMalletAt,
+      applySwapBetween,
+      gameState,
+      moveItem,
+      playSound,
+      selectedSlot,
+      shelves,
+      showStatus,
+      swapFirstSlot,
+    ]
+  );
+
+  useEffect(() => {
+    activePowerUpRef.current = activePowerUp;
+    moveItemRef.current = moveItem;
+    handleSlotTapRef.current = handleSlotTap;
+  }, [activePowerUp, moveItem, handleSlotTap]);
+
+  useEffect(() => {
+    if (!isPointerTracking) return;
+
+    const findEmptySlotAt = (clientX: number, clientY: number): SelectedSlot | null => {
+      const elements = document.elementsFromPoint(clientX, clientY);
+      for (const el of elements) {
+        const attr = el.getAttribute("data-empty-slot");
+        if (attr && attr.includes(":")) {
+          const [sStr, slotStr] = attr.split(":");
+          const shelfIdx = Number(sStr);
+          const slotIdx = Number(slotStr);
+          if (!Number.isNaN(shelfIdx) && !Number.isNaN(slotIdx)) {
+            return { shelfIdx, slotIdx };
+          }
+        }
+      }
+      return null;
+    };
+
+    const computeLandingOffset = (selector: string, clientX: number, clientY: number) => {
+      const el = document.querySelector(selector);
+      if (!el) return { dx: 0, dy: 0 };
+      const rect = el.getBoundingClientRect();
+      const targetCenterX = rect.left + rect.width / 2;
+      const targetCenterY = rect.bottom - rect.height * 0.45;
+      return {
+        dx: clientX - targetCenterX,
+        dy: clientY - targetCenterY,
+      };
+    };
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      const draft = pointerDraftRef.current;
+      if (!draft) return;
+
+      if (!draft.hasDragged) {
+        const dist = Math.hypot(ev.clientX - draft.startX, ev.clientY - draft.startY);
+        if (dist > 8 && activePowerUpRef.current === null) {
+          draft.hasDragged = true;
+          setSelectedSlot(null);
+          setRecentLanding(null);
+          dragX.set(ev.clientX);
+          dragY.set(ev.clientY);
+          setActiveDrag({
+            shelfIdx: draft.shelfIdx,
+            slotIdx: draft.slotIdx,
+            item: draft.item,
+          });
+        }
+      }
+
+      if (draft.hasDragged) {
+        dragX.set(ev.clientX);
+        dragY.set(ev.clientY);
+        const target = findEmptySlotAt(ev.clientX, ev.clientY);
+        const key = target ? `${target.shelfIdx}:${target.slotIdx}` : null;
+        if (key !== dragOverKeyRef.current) {
+          dragOverKeyRef.current = key;
+          setDragOverSlot(target);
+        }
+      }
+    };
+
+    const finishPointer = (ev: PointerEvent, cancelled: boolean) => {
+      const draft = pointerDraftRef.current;
+      pointerDraftRef.current = null;
+      dragOverKeyRef.current = null;
+      setIsPointerTracking(false);
+      setDragOverSlot(null);
+
+      if (!draft) {
+        setActiveDrag(null);
         return;
       }
-      if (swapFirstSlot.shelfIdx === shelfIdx && swapFirstSlot.slotIdx === slotIdx) {
-        setSwapFirstSlot(null);
-        return;
+
+      if (draft.hasDragged) {
+        const target = cancelled ? null : findEmptySlotAt(ev.clientX, ev.clientY);
+        if (target) {
+          const { dx, dy } = computeLandingOffset(
+            `[data-empty-slot="${target.shelfIdx}:${target.slotIdx}"]`,
+            ev.clientX,
+            ev.clientY
+          );
+          triggerLandingOffset(draft.item.id, dx, dy);
+          setActiveDrag(null);
+          moveItemRef.current(
+            draft.shelfIdx,
+            draft.slotIdx,
+            target.shelfIdx,
+            target.slotIdx
+          );
+        } else {
+          const { dx, dy } = computeLandingOffset(
+            `[data-front-slot="${draft.shelfIdx}:${draft.slotIdx}"]`,
+            ev.clientX,
+            ev.clientY
+          );
+          triggerLandingOffset(draft.item.id, dx, dy);
+          setActiveDrag(null);
+        }
+      } else if (!cancelled) {
+        handleSlotTapRef.current(draft.shelfIdx, draft.slotIdx);
       }
-      applySwapBetween(swapFirstSlot, { shelfIdx, slotIdx });
-      return;
-    }
+    };
 
-    if (item) {
-      // Tapping the already selected item deselects it; tapping another front item selects it
-      if (
-        selectedSlot &&
-        selectedSlot.shelfIdx === shelfIdx &&
-        selectedSlot.slotIdx === slotIdx
-      ) {
-        setSelectedSlot(null);
-      } else {
-        setSelectedSlot({ shelfIdx, slotIdx });
-        playSound("click");
-      }
-      return;
-    }
+    const onUp = (ev: PointerEvent) => finishPointer(ev, false);
+    const onCancel = (ev: PointerEvent) => finishPointer(ev, true);
 
-    // Tapping an empty slot while an item is selected moves the item there
-    if (selectedSlot) {
-      moveItem(selectedSlot.shelfIdx, selectedSlot.slotIdx, shelfIdx, slotIdx);
-    }
-  };
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
 
-  const handleDragStart = (
-    e: React.DragEvent<HTMLButtonElement>,
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+  }, [dragX, dragY, isPointerTracking, triggerLandingOffset]);
+
+  const handleItemPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
     shelfIdx: number,
-    slotIdx: number
+    slotIdx: number,
+    item: GameItem
   ) => {
-    if (gameState !== "playing" || activePowerUp !== null) {
-      e.preventDefault();
-      return;
-    }
-    setSelectedSlot({ shelfIdx, slotIdx });
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", `${shelfIdx}:${slotIdx}`);
-  };
+    if (gameState !== "playing") return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
 
-  const handleDropOnSlot = (
-    e: React.DragEvent<HTMLButtonElement>,
-    toShelfIdx: number,
-    toSlotIdx: number
-  ) => {
-    e.preventDefault();
-    setDragOverSlot(null);
-    if (gameState !== "playing" || activePowerUp !== null) return;
-
-    const raw = e.dataTransfer.getData("text/plain");
-    if (raw && raw.includes(":")) {
-      const [fromShelfStr, fromSlotStr] = raw.split(":");
-      const fromShelf = Number(fromShelfStr);
-      const fromSlot = Number(fromSlotStr);
-      if (!Number.isNaN(fromShelf) && !Number.isNaN(fromSlot)) {
-        moveItem(fromShelf, fromSlot, toShelfIdx, toSlotIdx);
-        return;
-      }
-    }
-
-    if (selectedSlot) {
-      moveItem(selectedSlot.shelfIdx, selectedSlot.slotIdx, toShelfIdx, toSlotIdx);
-    }
+    pointerDraftRef.current = {
+      shelfIdx,
+      slotIdx,
+      item,
+      startX: e.clientX,
+      startY: e.clientY,
+      hasDragged: false,
+    };
+    dragX.set(e.clientX);
+    dragY.set(e.clientY);
+    setIsPointerTracking(true);
   };
 
   const handleUndo = () => {
     if (history.length === 0) return;
+    cancelActiveDrag();
+    setRecentLanding(null);
     const lastState = history[history.length - 1];
     setShelves(lastState.shelves);
     setScore(lastState.score);
@@ -1113,6 +1324,8 @@ export function GameViewport({
 
   const handleShuffle = () => {
     if (gameState !== "playing") return;
+    cancelActiveDrag();
+    setRecentLanding(null);
     const allItems: GameItem[] = [];
     shelves.forEach((shelf) => {
       shelf.front.forEach((item) => {
@@ -1285,7 +1498,7 @@ export function GameViewport({
       className={`relative bg-[#1a226c] text-white overflow-hidden shadow-2xl border border-white/15 flex flex-col select-none ${
         isTheaterMode
           ? "fixed inset-0 z-50 w-screen h-[100dvh] rounded-none"
-          : "w-full max-w-5xl mx-auto rounded-2xl"
+          : "w-full max-w-6xl mx-auto rounded-2xl"
       }`}
     >
       {/* Challenge & Mode Switcher Bar */}
@@ -1390,9 +1603,9 @@ export function GameViewport({
         </button>
       </div>
 
-      {/* Game Top HUD Bar */}
-      <div className="bg-[#151a54]/90 backdrop-blur-md px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 z-20">
-        <div className="flex items-center flex-wrap gap-2 sm:gap-3">
+      {/* Game Top HUD Bar (Fixed single-row height on desktop/tablet to prevent vertical jumps) */}
+      <div className="bg-[#151a54]/90 backdrop-blur-md px-4 sm:px-6 py-2.5 min-h-[64px] flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 z-20">
+        <div className="flex items-center flex-wrap gap-2 sm:gap-2.5">
           {mode === "classic" ? (
             <div className="flex items-center gap-1 bg-gradient-to-r from-red-500/25 to-orange-500/25 border border-red-400/35 px-2 py-1 rounded-full min-h-11">
               <button
@@ -1445,22 +1658,10 @@ export function GameViewport({
 
           <div className="flex items-center gap-2 bg-white/10 border border-white/10 px-4 min-h-11 rounded-full">
             <Sparkles className="size-4 text-amber-300" />
-            <span className="text-sm font-bold text-amber-100">
+            <span className="text-sm font-bold text-amber-100 tabular-nums">
               Score: {score.toLocaleString("en-US")}
             </span>
           </div>
-
-          {combo > 1 && (
-            <div className="flex items-center gap-1.5 bg-gradient-to-r from-amber-500 to-red-500 text-white px-3 py-1.5 rounded-full text-xs font-black animate-pulse shadow-lg">
-              <Flame className="size-3.5 fill-current" /> {combo}x COMBO!
-            </div>
-          )}
-
-          {statusMessage && (
-            <div className="flex items-center gap-1.5 bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 px-3 py-1.5 rounded-full text-xs font-semibold">
-              {statusMessage}
-            </div>
-          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -1468,7 +1669,7 @@ export function GameViewport({
             type="button"
             onClick={handleHint}
             disabled={gameState !== "playing" || totalRemainingItems === 0}
-            className="min-h-11 px-3.5 rounded-xl bg-amber-500/25 border border-amber-400/40 hover:bg-amber-500/35 text-amber-200 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 text-xs font-bold touch-manipulation"
+            className="min-h-11 px-3.5 rounded-xl bg-amber-500/25 border border-amber-400/40 hover:bg-amber-500/35 text-amber-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 cursor-pointer flex items-center gap-1.5 text-xs font-bold touch-manipulation"
             title="Show Hint"
           >
             <Lightbulb className="size-4" />
@@ -1479,7 +1680,7 @@ export function GameViewport({
             type="button"
             onClick={handleUndo}
             disabled={history.length === 0}
-            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
+            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
             title="Undo Move"
             aria-label="Undo Move"
           >
@@ -1490,7 +1691,7 @@ export function GameViewport({
             type="button"
             onClick={handleShuffle}
             disabled={gameState !== "playing" || totalRemainingItems === 0}
-            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
+            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
             title="Shuffle Shelves"
             aria-label="Shuffle Shelves"
           >
@@ -1500,7 +1701,7 @@ export function GameViewport({
           <button
             type="button"
             onClick={handleRestartCurrent}
-            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 transition-all active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
+            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 transition-colors active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
             title="Restart Puzzle"
             aria-label="Restart Puzzle"
           >
@@ -1510,7 +1711,7 @@ export function GameViewport({
           <button
             type="button"
             onClick={onToggleTheaterMode}
-            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 transition-all active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
+            className="size-11 rounded-xl bg-white/10 hover:bg-white/20 transition-colors active:scale-95 cursor-pointer flex items-center justify-center touch-manipulation"
             title={isTheaterMode ? "Exit Expanded Mode" : "Expand Game View"}
             aria-label="Toggle Expanded View"
           >
@@ -1524,7 +1725,7 @@ export function GameViewport({
       </div>
 
       {/* Main 3D Wooden Cabinet Arena */}
-      <div className="flex-1 px-3 sm:px-6 py-4 sm:py-6 flex flex-col justify-between min-h-[500px] relative overflow-y-auto bg-gradient-to-b from-[#252e8f] via-[#20277a] to-[#192066]">
+      <div className="flex-1 px-3 sm:px-6 py-3 sm:py-4 flex flex-col justify-start min-h-[540px] sm:min-h-[590px] relative overflow-y-auto bg-gradient-to-b from-[#252e8f] via-[#20277a] to-[#192066]">
         {/* Subtle Geometric Wallpaper Pattern */}
         <svg
           className="absolute inset-0 w-full h-full opacity-25 pointer-events-none"
@@ -1546,235 +1747,351 @@ export function GameViewport({
           <rect width="100%" height="100%" fill="url(#shelf-backdrop-pattern)" />
         </svg>
 
-        {/* Top Instruction Strip */}
-        <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-indigo-100/90 mb-3 px-1">
-          <span>
-            {activePowerUp === "mallet"
-              ? "MALLET ARMED: Tap any front item to smash ALL matching goods on every shelf!"
-              : activePowerUp === "swap"
-              ? swapFirstSlot
-                ? "SWAP ARMED: Tap a second front item to swap places!"
-                : "SWAP ARMED: Tap the first front item to swap!"
-              : selectedSlot
-              ? "Tap any empty shelf slot to place the selected item!"
-              : "Tap or drag items onto a shelf — match 3 identical goods on the same shelf to clear them."}
-          </span>
-          <div className="flex items-center gap-3 font-bold text-amber-200 shrink-0">
-            <span>{totalRemainingItems} items left</span>
-            <span className="text-indigo-200/80 font-medium">
-              • {totalFrontEmpty} open {totalFrontEmpty === 1 ? "slot" : "slots"}
-            </span>
+        {/* Fixed-Height Status & Instruction Bar (Strictly h-10 so board NEVER jumps vertically) */}
+        <div className="relative z-20 h-10 shrink-0 flex items-center justify-between gap-3 mb-2 px-1">
+          <div className="min-w-0 flex-1 flex items-center gap-2">
+            {activePowerUp ? (
+              <div className="inline-flex items-center gap-2 bg-amber-500/25 border border-amber-300/60 rounded-lg px-3 h-8 max-w-full">
+                <span className="text-xs font-bold text-amber-100 truncate">
+                  {activePowerUp === "mallet"
+                    ? "Mallet ready — tap an item to clear all of that kind"
+                    : swapFirstSlot
+                    ? "Swap ready — now tap the second item"
+                    : "Swap ready — tap the first item"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePowerUp(null);
+                    setSwapFirstSlot(null);
+                  }}
+                  className="px-2 py-0.5 rounded bg-black/45 hover:bg-black/65 text-[11px] font-bold text-white shrink-0 cursor-pointer touch-manipulation"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : statusMessage ? (
+              <div className="inline-flex items-center gap-1.5 bg-emerald-500/25 border border-emerald-400/45 text-emerald-100 px-3 h-8 rounded-full text-xs font-semibold truncate max-w-full">
+                <span className="truncate">{statusMessage}</span>
+              </div>
+            ) : (
+              <span className="text-xs sm:text-sm text-indigo-100/90 truncate">
+                {selectedSlot
+                  ? "Tap any empty shelf slot to place the selected item!"
+                  : "Tap or drag goods onto a shelf — match 3 identical goods to clear."}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {combo > 1 && (
+              <span className="inline-flex items-center gap-1 bg-gradient-to-r from-amber-500 to-red-500 text-white px-2.5 h-7 rounded-full text-xs font-black shadow-md">
+                <Flame className="size-3 fill-current" /> {combo}x
+              </span>
+            )}
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-amber-200 tabular-nums">
+              <span>{totalRemainingItems} left</span>
+              <span className="hidden sm:inline text-indigo-200/80 font-medium">
+                • {totalFrontEmpty} open
+              </span>
+            </div>
           </div>
         </div>
 
-        {/* Active Power-Up Targeting Banner */}
-        {activePowerUp && (
-          <div className="relative z-20 mb-3 mx-auto max-w-xl w-full bg-amber-500/20 border border-amber-300/60 rounded-xl px-4 py-2 flex items-center justify-between gap-3 shadow-lg">
-            <span className="text-xs sm:text-sm font-bold text-amber-100">
-              {activePowerUp === "mallet"
-                ? "Mallet ready — tap an item to clear all of that kind"
-                : swapFirstSlot
-                ? "Swap ready — now tap the second item"
-                : "Swap ready — tap the first item"}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setActivePowerUp(null);
-                setSwapFirstSlot(null);
-              }}
-              className="min-h-9 px-3 rounded-lg bg-black/40 hover:bg-black/60 text-xs font-bold text-white cursor-pointer touch-manipulation"
-            >
-              Cancel
-            </button>
-          </div>
-        )}
+        {/* 3-Column 3D Wooden Shelf Cabinet (Larger, Fixed Top-Anchored Position) */}
+        <LayoutGroup id="goods-sorter-cabinet">
+          <div className="relative z-10 w-full max-w-5xl mx-auto pt-4 sm:pt-5 pb-2">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-y-6 md:gap-y-0 md:gap-x-0 items-start">
+              {columns.map((colCubbies, colIdx) => {
+                const isCenterColumn = colIdx === 1;
+                return (
+                  <div
+                    key={colIdx}
+                    className={`relative flex flex-col ${
+                      isCenterColumn ? "md:-translate-y-4 z-10" : "z-0"
+                    }`}
+                  >
+                    {/* Top Wooden Cornice Molding */}
+                    <div className="h-4 sm:h-5 rounded-t-md bg-gradient-to-b from-[#fbb468] via-[#ec913f] to-[#c76b22] border-t border-x border-[#ffd7a1]/60 shadow-md relative">
+                      <div className="absolute inset-x-0 bottom-0 h-1 bg-[#994a12]/50" />
+                    </div>
 
-        {/* 3-Column 3D Wooden Shelf Cabinet */}
-        <div className="relative z-10 my-auto w-full max-w-4xl mx-auto pt-4 sm:pt-6 pb-2">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-y-6 md:gap-y-0 md:gap-x-0 items-start">
-            {columns.map((colCubbies, colIdx) => {
-              const isCenterColumn = colIdx === 1;
-              return (
-                <div
-                  key={colIdx}
-                  className={`relative flex flex-col transition-transform ${
-                    isCenterColumn ? "md:-translate-y-4 z-10" : "z-0"
-                  }`}
-                >
-                  {/* Top Wooden Cornice Molding */}
-                  <div className="h-4 sm:h-5 rounded-t-md bg-gradient-to-b from-[#fbb468] via-[#ec913f] to-[#c76b22] border-t border-x border-[#ffd7a1]/60 shadow-md relative">
-                    <div className="absolute inset-x-0 bottom-0 h-1 bg-[#994a12]/50" />
-                  </div>
+                    {/* Outer Cabinet Frame */}
+                    <div className="bg-[#d67b2e] px-2 sm:px-3 pb-2.5 shadow-[0_14px_28px_rgba(8,10,40,0.65)] border-x border-[#b05819] flex flex-col">
+                      {colCubbies.map(({ shelf, shelfIdx }) => {
+                        const frontBackLayer = shelf.backLayers[0] ?? null;
+                        const isJustMatched = matchedShelfId === shelf.id;
+                        const isShelfCleared =
+                          shelf.front.every((s) => s === null) &&
+                          shelf.backLayers.length === 0;
 
-                  {/* Outer Cabinet Frame */}
-                  <div className="bg-[#d67b2e] px-2 sm:px-2.5 pb-2.5 shadow-[0_14px_28px_rgba(8,10,40,0.65)] border-x border-[#b05819] flex flex-col">
-                    {colCubbies.map(({ shelf, shelfIdx }) => {
-                      const frontBackLayer = shelf.backLayers[0] ?? null;
-                      const isJustMatched = matchedShelfId === shelf.id;
-                      const isShelfCleared =
-                        shelf.front.every((s) => s === null) &&
-                        shelf.backLayers.length === 0;
-
-                      return (
-                        <div
-                          key={shelf.id}
-                          className="relative flex flex-col"
-                        >
-                          {/* Recessed 3D Wooden Cubby Box */}
-                          <div
-                            className={`relative h-[108px] sm:h-[120px] px-1.5 sm:px-2 pt-3 pb-1 flex items-end justify-between gap-1 overflow-hidden transition-colors ${
-                              isJustMatched
-                                ? "bg-gradient-to-b from-emerald-900 via-amber-800 to-emerald-950"
-                                : "bg-gradient-to-b from-[#5c2c0e] via-[#7c3e17] to-[#633010]"
-                            } shadow-[inset_0_10px_18px_rgba(24,8,0,0.75),inset_4px_0_10px_rgba(24,8,0,0.45),inset_-4px_0_10px_rgba(24,8,0,0.45)] border-x border-[#9f5018]/70`}
-                          >
-                            {/* Back-layer depth indicator */}
-                            {shelf.backLayers.length > 0 && (
+                        return (
+                          <div key={shelf.id} className="relative flex flex-col">
+                            {/* Recessed 3D Wooden Cubby Box (No overflow-hidden on outer wrapper so gliding items never clip) */}
+                            <div className="relative h-[124px] sm:h-[138px] md:h-[146px] px-1.5 sm:px-2.5 pt-2 pb-1 flex items-end justify-between gap-1 border-x border-[#9f5018]/70">
+                              {/* Inner Wood Shadow Backdrop */}
                               <div
-                                className="absolute top-1.5 right-1.5 z-20 px-1.5 py-0.5 rounded bg-black/55 border border-amber-300/30 text-[10px] font-bold text-amber-200 flex items-center gap-1 pointer-events-none"
-                                title={`${shelf.backLayers.length} hidden row(s) behind front items`}
-                              >
-                                <Layers className="size-2.5" />
-                                <span>+{shelf.backLayers.length}</span>
-                              </div>
-                            )}
-
-                            {/* Back Row Layer (darkened silhouette behind front items) */}
-                            {frontBackLayer && (
-                              <div
-                                className="absolute inset-x-1.5 sm:inset-x-2 bottom-2.5 grid grid-cols-3 gap-1 pointer-events-none z-0"
+                                className={`absolute inset-0 overflow-hidden pointer-events-none transition-colors duration-300 ${
+                                  isJustMatched
+                                    ? "bg-gradient-to-b from-emerald-900 via-amber-800 to-emerald-950"
+                                    : "bg-gradient-to-b from-[#5c2c0e] via-[#7c3e17] to-[#633010]"
+                                } shadow-[inset_0_10px_18px_rgba(24,8,0,0.75),inset_4px_0_10px_rgba(24,8,0,0.45),inset_-4px_0_10px_rgba(24,8,0,0.45)]`}
                                 aria-hidden="true"
-                              >
-                                {frontBackLayer.map((backItem, bSlotIdx) => (
-                                  <div
-                                    key={bSlotIdx}
-                                    className="flex items-end justify-center -translate-y-2.5 sm:-translate-y-3 scale-90 opacity-95"
-                                  >
-                                    {backItem ? (
-                                      <GoodsArtwork
-                                        type={backItem.type}
-                                        isBackLayer
-                                        className="w-12 h-15 sm:w-14 sm:h-17"
-                                      />
-                                    ) : null}
-                                  </div>
-                                ))}
-                              </div>
-                            )}
+                              />
 
-                            {/* Front Row (3 Interactive Slots) */}
-                            <div className="relative z-10 w-full grid grid-cols-3 gap-1 items-end">
-                              {shelf.front.map((item, slotIdx) => {
-                                const isSelected =
-                                  selectedSlot?.shelfIdx === shelfIdx &&
-                                  selectedSlot?.slotIdx === slotIdx;
-                                const isSwapFirst =
-                                  swapFirstSlot?.shelfIdx === shelfIdx &&
-                                  swapFirstSlot?.slotIdx === slotIdx;
-                                const isHintSource =
-                                  hintMove?.fromShelf === shelfIdx &&
-                                  hintMove?.fromSlot === slotIdx;
-                                const isHintTarget =
-                                  hintMove?.toShelf === shelfIdx &&
-                                  hintMove?.toSlot === slotIdx;
-                                const isDragTarget =
-                                  dragOverSlot?.shelfIdx === shelfIdx &&
-                                  dragOverSlot?.slotIdx === slotIdx;
+                              {/* Back-layer depth indicator */}
+                              {shelf.backLayers.length > 0 && (
+                                <div
+                                  className="absolute top-1.5 right-1.5 z-20 px-1.5 py-0.5 rounded bg-black/55 border border-amber-300/30 text-[10px] font-bold text-amber-200 flex items-center gap-1 pointer-events-none"
+                                  title={`${shelf.backLayers.length} hidden row(s) behind front items`}
+                                >
+                                  <Layers className="size-2.5" />
+                                  <span>+{shelf.backLayers.length}</span>
+                                </div>
+                              )}
 
-                                if (item) {
+                              {/* Back Row Layer (darkened silhouette behind front items) */}
+                              {frontBackLayer && (
+                                <div
+                                  className="absolute inset-x-1.5 sm:inset-x-2.5 bottom-3 grid grid-cols-3 gap-1 pointer-events-none z-0"
+                                  aria-hidden="true"
+                                >
+                                  {frontBackLayer.map((backItem, bSlotIdx) => (
+                                    <div
+                                      key={bSlotIdx}
+                                      className="flex items-end justify-center -translate-y-3 sm:-translate-y-4 scale-90 opacity-95"
+                                    >
+                                      {backItem ? (
+                                        <motion.div
+                                          layoutId={backItem.id}
+                                          layout="position"
+                                          initial={false}
+                                          transition={{
+                                            layout: {
+                                              type: "spring",
+                                              stiffness: 380,
+                                              damping: 32,
+                                              mass: 0.85,
+                                            },
+                                          }}
+                                          className="will-change-transform"
+                                        >
+                                          <GoodsArtwork
+                                            type={backItem.type}
+                                            isBackLayer
+                                            className="w-14 h-17 sm:w-16 sm:h-20"
+                                          />
+                                        </motion.div>
+                                      ) : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Front Row (3 Fixed-Size Interactive Slots) */}
+                              <div className="relative z-10 w-full grid grid-cols-3 gap-1 items-end">
+                                {shelf.front.map((item, slotIdx) => {
+                                  const isSelected =
+                                    selectedSlot?.shelfIdx === shelfIdx &&
+                                    selectedSlot?.slotIdx === slotIdx;
+                                  const isSwapFirst =
+                                    swapFirstSlot?.shelfIdx === shelfIdx &&
+                                    swapFirstSlot?.slotIdx === slotIdx;
+                                  const isHintSource =
+                                    hintMove?.fromShelf === shelfIdx &&
+                                    hintMove?.fromSlot === slotIdx;
+                                  const isHintTarget =
+                                    hintMove?.toShelf === shelfIdx &&
+                                    hintMove?.toSlot === slotIdx;
+                                  const isDragTarget =
+                                    dragOverSlot?.shelfIdx === shelfIdx &&
+                                    dragOverSlot?.slotIdx === slotIdx;
+                                  const isBeingDragged =
+                                    activeDrag?.shelfIdx === shelfIdx &&
+                                    activeDrag?.slotIdx === slotIdx;
+
+                                  if (item) {
+                                    const isJustLanded =
+                                      recentLanding?.itemId === item.id;
+                                    return (
+                                      <button
+                                        key={`slot-${shelfIdx}-${slotIdx}`}
+                                        type="button"
+                                        data-front-slot={`${shelfIdx}:${slotIdx}`}
+                                        onPointerDown={(e) =>
+                                          handleItemPointerDown(e, shelfIdx, slotIdx, item)
+                                        }
+                                        onClick={(e) => {
+                                          if (e.detail === 0) {
+                                            handleSlotTap(shelfIdx, slotIdx);
+                                          }
+                                        }}
+                                        className={`relative h-[96px] sm:h-[108px] md:h-[116px] flex flex-col items-center justify-end pb-0.5 rounded-xl border-2 cursor-grab active:cursor-grabbing touch-none focus:outline-none transition-colors duration-150 ${
+                                          isSwapFirst
+                                            ? "border-violet-300 bg-violet-400/20"
+                                            : isSelected
+                                            ? "border-amber-300 bg-amber-300/15"
+                                            : isHintSource
+                                            ? "border-emerald-400 bg-emerald-400/15"
+                                            : activePowerUp === "mallet"
+                                            ? "border-transparent hover:border-amber-300/80"
+                                            : "border-transparent"
+                                        }`}
+                                        title={`${item.name} — tap or drag to move`}
+                                        aria-label={`${item.name} on shelf ${shelfIdx + 1}, slot ${slotIdx + 1}`}
+                                      >
+                                        {!isBeingDragged ? (
+                                          <motion.div
+                                            layoutId={isJustLanded ? undefined : item.id}
+                                            layout={isJustLanded ? undefined : "position"}
+                                            initial={
+                                              isJustLanded
+                                                ? {
+                                                    x: recentLanding.dx,
+                                                    y: recentLanding.dy,
+                                                    scale: 1.12,
+                                                  }
+                                                : false
+                                            }
+                                            animate={{
+                                              x: 0,
+                                              y: isSelected || isSwapFirst ? -10 : 0,
+                                              scale:
+                                                isSelected || isSwapFirst
+                                                  ? 1.09
+                                                  : isHintSource
+                                                  ? 1.05
+                                                  : 1,
+                                            }}
+                                            whileHover={
+                                              gameState === "playing" && !isSelected
+                                                ? { y: -4, scale: 1.04 }
+                                                : undefined
+                                            }
+                                            transition={{
+                                              layout: {
+                                                type: "spring",
+                                                stiffness: 360,
+                                                damping: 30,
+                                                mass: 0.72,
+                                              },
+                                              x: {
+                                                type: "spring",
+                                                stiffness: 420,
+                                                damping: 32,
+                                                mass: 0.7,
+                                              },
+                                              y: {
+                                                type: "spring",
+                                                stiffness: 440,
+                                                damping: 30,
+                                              },
+                                              scale: {
+                                                type: "spring",
+                                                stiffness: 440,
+                                                damping: 30,
+                                              },
+                                            }}
+                                            className="will-change-transform pointer-events-none relative z-30"
+                                          >
+                                            <GoodsArtwork
+                                              type={item.type}
+                                              className="w-16 h-20 sm:w-18 sm:h-22 md:w-20 md:h-24"
+                                            />
+                                          </motion.div>
+                                        ) : (
+                                          <div className="w-16 h-20 sm:w-18 sm:h-22 opacity-0 pointer-events-none" />
+                                        )}
+                                      </button>
+                                    );
+                                  }
+
+                                  // Empty Slot (Fixed-Height Tap & Drop Target)
                                   return (
                                     <button
-                                      key={item.id}
+                                      key={`empty-${shelfIdx}-${slotIdx}`}
                                       type="button"
-                                      draggable={
-                                        gameState === "playing" && activePowerUp === null
-                                      }
-                                      onDragStart={(e) =>
-                                        handleDragStart(e, shelfIdx, slotIdx)
-                                      }
+                                      data-empty-slot={`${shelfIdx}:${slotIdx}`}
                                       onClick={() => handleSlotTap(shelfIdx, slotIdx)}
-                                      className={`relative min-h-[76px] sm:min-h-[84px] flex flex-col items-center justify-end pb-0.5 rounded-xl transition-all cursor-pointer touch-manipulation focus:outline-none ${
-                                        isSwapFirst
-                                          ? "-translate-y-2.5 scale-110 ring-2 ring-violet-300 bg-violet-400/25 shadow-[0_10px_18px_rgba(0,0,0,0.55)]"
-                                          : activePowerUp === "mallet"
-                                          ? "hover:-translate-y-1.5 hover:ring-2 hover:ring-amber-300 active:scale-95"
-                                          : isSelected
-                                          ? "-translate-y-2.5 scale-110 ring-2 ring-amber-300 bg-amber-300/15 shadow-[0_10px_18px_rgba(0,0,0,0.55)]"
-                                          : isHintSource
-                                          ? "-translate-y-1.5 scale-105 ring-2 ring-emerald-400 bg-emerald-400/15 animate-pulse"
-                                          : "hover:-translate-y-1 active:scale-95"
+                                      className={`h-[96px] sm:h-[108px] md:h-[116px] rounded-xl border-2 flex items-center justify-center transition-colors duration-150 touch-manipulation ${
+                                        isHintTarget
+                                          ? "border-dashed border-emerald-400 bg-emerald-400/20 animate-pulse cursor-pointer"
+                                          : isDragTarget
+                                          ? "border-dashed border-amber-300 bg-amber-300/25 cursor-pointer"
+                                          : (selectedSlot || activeDrag) && !activePowerUp
+                                          ? "border-dashed border-amber-300/55 bg-amber-200/10 hover:bg-amber-200/20 cursor-pointer"
+                                          : "border-transparent"
                                       }`}
-                                      title={`${item.name} — tap or drag to move`}
-                                      aria-label={`${item.name} on shelf ${shelfIdx + 1}, slot ${slotIdx + 1}`}
+                                      aria-label={`Empty slot ${slotIdx + 1} on shelf ${shelfIdx + 1}`}
+                                      title={
+                                        selectedSlot && !activePowerUp
+                                          ? "Tap to place item here"
+                                          : isShelfCleared
+                                          ? "Shelf cleared"
+                                          : "Empty shelf slot"
+                                      }
                                     >
-                                      <GoodsArtwork
-                                        type={item.type}
-                                        className="w-13 h-16 sm:w-15 sm:h-19 pointer-events-none"
-                                      />
+                                      {(selectedSlot || activeDrag) && !activePowerUp && (
+                                        <span
+                                          className={`size-3 rounded-full pointer-events-none transition-transform duration-150 ${
+                                            isDragTarget
+                                              ? "bg-amber-200 scale-125"
+                                              : "bg-amber-300/60"
+                                          }`}
+                                        />
+                                      )}
                                     </button>
                                   );
-                                }
+                                })}
+                              </div>
+                            </div>
 
-                                // Empty Slot (Drop / Tap Target)
-                                return (
-                                  <button
-                                    key={`empty-${shelfIdx}-${slotIdx}`}
-                                    type="button"
-                                    onClick={() => handleSlotTap(shelfIdx, slotIdx)}
-                                    onDragOver={(e) => {
-                                      if (selectedSlot || e.dataTransfer.types.length > 0) {
-                                        e.preventDefault();
-                                        setDragOverSlot({ shelfIdx, slotIdx });
-                                      }
-                                    }}
-                                    onDragLeave={() => setDragOverSlot(null)}
-                                    onDrop={(e) => handleDropOnSlot(e, shelfIdx, slotIdx)}
-                                    className={`min-h-[76px] sm:min-h-[84px] rounded-xl flex items-center justify-center transition-all touch-manipulation ${
-                                      isHintTarget
-                                        ? "border-2 border-dashed border-emerald-400 bg-emerald-400/20 animate-pulse cursor-pointer"
-                                        : isDragTarget
-                                        ? "border-2 border-dashed border-amber-300 bg-amber-300/25 scale-105 cursor-pointer"
-                                        : selectedSlot && !activePowerUp
-                                        ? "border-2 border-dashed border-amber-300/55 bg-amber-200/10 hover:bg-amber-200/20 cursor-pointer"
-                                        : "border border-transparent"
-                                    }`}
-                                    aria-label={`Empty slot ${slotIdx + 1} on shelf ${shelfIdx + 1}`}
-                                    title={
-                                      selectedSlot && !activePowerUp
-                                        ? "Tap to place item here"
-                                        : isShelfCleared
-                                        ? "Shelf cleared"
-                                        : "Empty shelf slot"
-                                    }
-                                  >
-                                    {selectedSlot && !activePowerUp && (
-                                      <span className="size-3 rounded-full bg-amber-300/60 pointer-events-none" />
-                                    )}
-                                  </button>
-                                );
-                              })}
+                            {/* 3D Beveled Wooden Shelf Plank */}
+                            <div className="relative z-20">
+                              <div className="h-2.5 bg-gradient-to-b from-[#f8ae62] to-[#e48a3a] border-t border-[#ffd8a8]/55" />
+                              <div className="h-2.5 bg-gradient-to-b from-[#d87c2c] to-[#aa5315] shadow-[0_3px_5px_rgba(0,0,0,0.45)]" />
                             </div>
                           </div>
-
-                          {/* 3D Beveled Wooden Shelf Plank */}
-                          <div className="relative z-20">
-                            <div className="h-2.5 bg-gradient-to-b from-[#f8ae62] to-[#e48a3a] border-t border-[#ffd8a8]/55" />
-                            <div className="h-2.5 bg-gradient-to-b from-[#d87c2c] to-[#aa5315] shadow-[0_3px_5px_rgba(0,0,0,0.45)]" />
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-        </div>
+
+          {/* Smooth 60fps Floating Drag Layer (centered under pointer with zero layout jitter) */}
+          {activeDrag && (
+            <motion.div
+              style={{
+                position: "fixed",
+                left: 0,
+                top: 0,
+                x: dragX,
+                y: dragY,
+                zIndex: 70,
+              }}
+              className="pointer-events-none will-change-transform"
+            >
+              <motion.div
+                initial={{ scale: 1 }}
+                animate={{ scale: 1.12 }}
+                transition={{ type: "spring", stiffness: 520, damping: 28 }}
+                className="-translate-x-1/2 -translate-y-1/2 drop-shadow-[0_16px_22px_rgba(0,0,0,0.68)]"
+              >
+                <GoodsArtwork
+                  type={activeDrag.item.type}
+                  className="w-18 h-22 sm:w-20 sm:h-24"
+                />
+              </motion.div>
+            </motion.div>
+          )}
+        </LayoutGroup>
 
         {/* Special Power-Ups Dock */}
-        <div className="relative z-10 mt-5 max-w-3xl w-full mx-auto bg-[#13184c]/90 backdrop-blur-md border border-white/15 rounded-2xl p-3 sm:p-4 shadow-xl">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        <div className="relative z-10 mt-3 max-w-4xl w-full mx-auto bg-[#13184c]/90 backdrop-blur-md border border-white/15 rounded-2xl p-2.5 sm:p-3 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <span className="text-xs font-extrabold uppercase tracking-wider text-amber-200 flex items-center gap-1.5">
               <Sparkles className="size-3.5 text-amber-400" />
               Special Power-Ups
@@ -1784,7 +2101,7 @@ export function GameViewport({
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => handleTogglePowerUp("mallet")}
@@ -1793,16 +2110,16 @@ export function GameViewport({
                 totalRemainingItems === 0 ||
                 (powerUps.mallet <= 0 && activePowerUp !== "mallet")
               }
-              className={`min-h-14 px-3.5 py-2 rounded-xl border flex items-center justify-between gap-2.5 transition-all cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
+              className={`min-h-12 px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
                 activePowerUp === "mallet"
                   ? "bg-amber-500 text-black border-amber-300 shadow-lg shadow-amber-500/30"
                   : "bg-amber-500/15 border-amber-400/35 text-amber-100 hover:bg-amber-500/25"
               }`}
               title="Tap an item to clear all identical goods across every shelf"
             >
-              <div className="flex items-center gap-2.5 text-left">
+              <div className="flex items-center gap-2 text-left">
                 <div
-                  className={`size-9 rounded-lg flex items-center justify-center shrink-0 ${
+                  className={`size-8 rounded-lg flex items-center justify-center shrink-0 ${
                     activePowerUp === "mallet"
                       ? "bg-black/15 text-black"
                       : "bg-amber-400/20 text-amber-300"
@@ -1840,11 +2157,11 @@ export function GameViewport({
                 totalRemainingItems < 3 ||
                 powerUps.magnet <= 0
               }
-              className="min-h-14 px-3.5 py-2 rounded-xl border bg-sky-500/15 border-sky-400/35 text-sky-100 hover:bg-sky-500/25 flex items-center justify-between gap-2.5 transition-all cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
+              className="min-h-12 px-3 py-1.5 rounded-xl border bg-sky-500/15 border-sky-400/35 text-sky-100 hover:bg-sky-500/25 flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
               title="Instantly pulls and clears 3 matching goods"
             >
-              <div className="flex items-center gap-2.5 text-left">
-                <div className="size-9 rounded-lg bg-sky-400/20 text-sky-300 flex items-center justify-center shrink-0">
+              <div className="flex items-center gap-2 text-left">
+                <div className="size-8 rounded-lg bg-sky-400/20 text-sky-300 flex items-center justify-center shrink-0">
                   <Magnet className="size-4" />
                 </div>
                 <div>
@@ -1867,16 +2184,16 @@ export function GameViewport({
                 totalRemainingItems < 2 ||
                 (powerUps.swap <= 0 && activePowerUp !== "swap")
               }
-              className={`min-h-14 px-3.5 py-2 rounded-xl border flex items-center justify-between gap-2.5 transition-all cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
+              className={`min-h-12 px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
                 activePowerUp === "swap"
                   ? "bg-violet-500 text-white border-violet-300 shadow-lg shadow-violet-500/30"
                   : "bg-violet-500/15 border-violet-400/35 text-violet-100 hover:bg-violet-500/25"
               }`}
               title="Swap any two front items on the shelves"
             >
-              <div className="flex items-center gap-2.5 text-left">
+              <div className="flex items-center gap-2 text-left">
                 <div
-                  className={`size-9 rounded-lg flex items-center justify-center shrink-0 ${
+                  className={`size-8 rounded-lg flex items-center justify-center shrink-0 ${
                     activePowerUp === "swap"
                       ? "bg-white/20 text-white"
                       : "bg-violet-400/20 text-violet-300"
@@ -2250,7 +2567,7 @@ export function GameViewport({
       </div>
 
       {/* Footer Status Bar */}
-      <div className="bg-[#121647]/95 backdrop-blur-md px-4 sm:px-6 py-3 flex items-center justify-between border-t border-white/10 text-xs text-indigo-200/80 z-20">
+      <div className="bg-[#121647]/95 backdrop-blur-md px-4 sm:px-6 py-2 flex items-center justify-between border-t border-white/10 text-xs text-indigo-200/80 z-20">
         <div className="flex items-center gap-3 sm:gap-4">
           <span>🎮 Goods Sorter 3D</span>
           <span className="hidden sm:inline">• Match 3 items on a shelf to clear</span>
