@@ -56,20 +56,20 @@ export function Header({
 
   return (
     <header className="sticky top-0 z-50 bg-[#1c1d22] text-white border-b border-white/10 shadow-md select-none">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 sm:h-18 flex items-center justify-between gap-4">
+      <div className="max-w-6xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
         <button
           type="button"
           onClick={onHomeClick}
-          className="flex items-center gap-3 group cursor-pointer text-left min-h-11 touch-manipulation"
+          className="flex items-center gap-2.5 group cursor-pointer text-left min-h-11 touch-manipulation"
         >
-          <div className="size-11 rounded-xl bg-gradient-to-tr from-[#ff4757] to-[#ff6b81] flex items-center justify-center shadow-lg shadow-red-500/30 group-hover:scale-105 transition-transform">
-            <Gamepad2 className="size-6 text-white" />
+          <div className="size-10 rounded-xl bg-gradient-to-tr from-[#ff4757] to-[#ff6b81] flex items-center justify-center shadow-lg shadow-red-500/30 group-hover:scale-105 transition-transform">
+            <Gamepad2 className="size-5 text-white" />
           </div>
           <div className="flex flex-col">
-            <span className="font-black text-xl sm:text-2xl tracking-wider bg-gradient-to-r from-[#ff4757] via-[#ff6b81] to-[#ffa502] bg-clip-text text-transparent">
+            <span className="font-black text-lg sm:text-xl tracking-wider bg-gradient-to-r from-[#ff4757] via-[#ff6b81] to-[#ffa502] bg-clip-text text-transparent leading-tight">
               GOODS SORTER
             </span>
-            <span className="text-[10px] uppercase tracking-widest text-zinc-400 font-semibold -mt-0.5">
+            <span className="text-[10px] uppercase tracking-widest text-zinc-400 font-semibold">
               3D Puzzle
             </span>
           </div>

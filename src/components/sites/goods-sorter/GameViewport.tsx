@@ -1,7 +1,7 @@
 "use client"
 
-import React, { useState, useRef, useCallback, useEffect } from "react";
-import { motion, LayoutGroup, useMotionValue } from "motion/react";
+import React, { useState, useRef, useCallback, useEffect, useMemo } from "react";
+import { motion, useMotionValue } from "motion/react";
 import {
   RotateCcw,
   Shuffle,
@@ -24,7 +24,6 @@ import {
   Minus,
   Plus,
   X,
-  Layers,
   Timer,
   Hammer,
   Magnet,
@@ -40,7 +39,12 @@ import {
   PowerUpType,
   ShelfCubby,
 } from "./types";
-import { GoodsArtwork, ITEM_CATALOG } from "./GoodsIcons";
+import { GoodsArtwork, GoodsSvgDefs, ITEM_CATALOG } from "./GoodsIcons";
+import {
+  CubbySizePreset,
+  LandingVector,
+  ShelfCubbyBox,
+} from "./ShelfCubbyBox";
 
 function hashSeed(input: string): number {
   let h = 2166136261;
@@ -319,8 +323,8 @@ function formatRewardLabel(reward: Partial<PowerUpInventory>): string {
   return parts.join(" • ");
 }
 
-function pruneAndAdvanceShelves(nextShelves: ShelfCubby[]): number {
-  let backAdvancedCount = 0;
+function pruneAndAdvanceShelves(nextShelves: ShelfCubby[]): GameItem[] {
+  const promotedItems: GameItem[] = [];
   for (const shelf of nextShelves) {
     shelf.backLayers = shelf.backLayers.filter((layer) =>
       layer.some((slot) => slot !== null)
@@ -329,11 +333,46 @@ function pruneAndAdvanceShelves(nextShelves: ShelfCubby[]): number {
       shelf.front.every((slot) => slot === null) &&
       shelf.backLayers.length > 0
     ) {
-      shelf.front = shelf.backLayers.shift()!;
-      backAdvancedCount++;
+      const nextFront = shelf.backLayers.shift()!;
+      shelf.front = nextFront;
+      for (const item of nextFront) {
+        if (item) promotedItems.push(item);
+      }
     }
   }
-  return backAdvancedCount;
+  return promotedItems;
+}
+
+const CUBBY_PRESETS: Record<"compact" | "standard" | "large", CubbySizePreset> = {
+  large: {
+    cubbyHeight: "h-[118px] sm:h-[132px] lg:h-[142px]",
+    slotHeight: "h-[94px] sm:h-[106px] lg:h-[114px]",
+    frontArt: "w-14 h-[70px] sm:w-18 sm:h-[88px] lg:w-20 lg:h-[94px]",
+    backArt: "w-12 h-[60px] sm:w-15 sm:h-[74px] lg:w-16 lg:h-[80px]",
+  },
+  standard: {
+    cubbyHeight: "h-[104px] sm:h-[116px] lg:h-[124px]",
+    slotHeight: "h-[84px] sm:h-[94px] lg:h-[100px]",
+    frontArt: "w-12 h-[60px] sm:w-16 sm:h-[78px] lg:w-[70px] lg:h-[86px]",
+    backArt: "w-10 h-[50px] sm:w-14 sm:h-[68px] lg:w-14 lg:h-[70px]",
+  },
+  compact: {
+    cubbyHeight: "h-[90px] sm:h-[98px] lg:h-[108px]",
+    slotHeight: "h-[74px] sm:h-[80px] lg:h-[88px]",
+    frontArt: "w-11 h-[54px] sm:w-14 sm:h-[68px] lg:w-16 lg:h-[76px]",
+    backArt: "w-9 h-[46px] sm:w-12 sm:h-[58px] lg:w-13 lg:h-[64px]",
+  },
+};
+
+interface CachedSlotRect {
+  shelfIdx: number;
+  slotIdx: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  cx: number;
+  cy: number;
 }
 
 const PRESET_CONFIGS: Record<
@@ -421,11 +460,7 @@ export function GameViewport({
     slotIdx: number;
     item: GameItem;
   } | null>(null);
-  const [recentLanding, setRecentLanding] = useState<{
-    itemId: string;
-    dx: number;
-    dy: number;
-  } | null>(null);
+  const [landingMap, setLandingMap] = useState<Record<string, LandingVector>>({});
   const [isPointerTracking, setIsPointerTracking] = useState(false);
   const [activePowerUp, setActivePowerUp] = useState<PowerUpType | null>(null);
   const [swapFirstSlot, setSwapFirstSlot] = useState<SelectedSlot | null>(null);
@@ -452,12 +487,21 @@ export function GameViewport({
     item: GameItem;
     startX: number;
     startY: number;
+    touchOffsetY: number;
     hasDragged: boolean;
   } | null>(null);
+  const cachedEmptyRectsRef = useRef<CachedSlotRect[]>([]);
+  const cachedSourceCenterRef = useRef<{ cx: number; cy: number } | null>(null);
   const dragOverKeyRef = useRef<string | null>(null);
   const activePowerUpRef = useRef<PowerUpType | null>(null);
   const moveItemRef = useRef<
-    (fromShelf: number, fromSlot: number, toShelf: number, toSlot: number) => void
+    (
+      fromShelf: number,
+      fromSlot: number,
+      toShelf: number,
+      toSlot: number,
+      skipMeasure?: boolean
+    ) => void
   >(() => {});
   const handleSlotTapRef = useRef<(shelfIdx: number, slotIdx: number) => void>(
     () => {}
@@ -465,20 +509,30 @@ export function GameViewport({
 
   const cancelActiveDrag = useCallback(() => {
     pointerDraftRef.current = null;
+    cachedEmptyRectsRef.current = [];
+    cachedSourceCenterRef.current = null;
     dragOverKeyRef.current = null;
     setIsPointerTracking(false);
     setActiveDrag(null);
     setDragOverSlot(null);
   }, []);
 
-  const triggerLandingOffset = useCallback((itemId: string, dx: number, dy: number) => {
+  const triggerLandingAnimations = useCallback((nextMap: Record<string, LandingVector>) => {
+    if (Object.keys(nextMap).length === 0) return;
     if (landingTimerRef.current) {
       clearTimeout(landingTimerRef.current);
     }
-    setRecentLanding({ itemId, dx, dy });
+    setLandingMap(nextMap);
     landingTimerRef.current = setTimeout(() => {
-      setRecentLanding(null);
-    }, 380);
+      setLandingMap({});
+    }, 300);
+  }, []);
+
+  const clearLandingAnimations = useCallback(() => {
+    if (landingTimerRef.current) {
+      clearTimeout(landingTimerRef.current);
+    }
+    setLandingMap({});
   }, []);
 
   useEffect(() => {
@@ -613,7 +667,7 @@ export function GameViewport({
     timedDuration?: number
   ) => {
     cancelActiveDrag();
-    setRecentLanding(null);
+    clearLandingAnimations();
     setMode(nextMode);
     setLevel(nextLevel);
     setSeedOffset(nextOffset);
@@ -817,7 +871,8 @@ export function GameViewport({
       fromShelfIdx: number,
       fromSlotIdx: number,
       toShelfIdx: number,
-      toSlotIdx: number
+      toSlotIdx: number,
+      skipMeasure = false
     ) => {
       if (gameState !== "playing") return;
       if (fromShelfIdx === toShelfIdx && fromSlotIdx === toSlotIdx) {
@@ -834,6 +889,25 @@ export function GameViewport({
 
       // Target slot must be empty
       if (targetShelf.front[toSlotIdx] !== null) return;
+
+      const pendingAnimations: Record<string, LandingVector> = {};
+      if (!skipMeasure) {
+        const fromEl = document.querySelector(
+          `[data-front-slot="${fromShelfIdx}:${fromSlotIdx}"]`
+        );
+        const toEl = document.querySelector(
+          `[data-empty-slot="${toShelfIdx}:${toSlotIdx}"]`
+        );
+        if (fromEl && toEl) {
+          const fr = fromEl.getBoundingClientRect();
+          const tr = toEl.getBoundingClientRect();
+          pendingAnimations[movingItem.id] = {
+            dx: fr.left + fr.width / 2 - (tr.left + tr.width / 2),
+            dy: fr.top + fr.height / 2 - (tr.top + tr.height / 2),
+            scale: 1.07,
+          };
+        }
+      }
 
       setHistory((prev) => [
         ...prev,
@@ -859,6 +933,7 @@ export function GameViewport({
       // Check if target shelf now has 3 matching items in front
       if (isRowTripleMatched(nextShelves[toShelfIdx].front)) {
         matched = true;
+        delete pendingAnimations[movingItem.id];
         const matchedName = nextShelves[toShelfIdx].front[0]!.name;
         nextShelves[toShelfIdx].front = [null, null, null];
         const earned = 300 + updatedCombo * 50;
@@ -872,9 +947,25 @@ export function GameViewport({
         playSound("place");
       }
 
-      const backAdvancedCount = pruneAndAdvanceShelves(nextShelves);
-      if (!matched && backAdvancedCount > 0) {
+      const promotedItems = pruneAndAdvanceShelves(nextShelves);
+      for (const promoted of promotedItems) {
+        pendingAnimations[promoted.id] = {
+          dx: 0,
+          dy: -14,
+          scale: 0.88,
+          isBackAdvance: true,
+        };
+      }
+      if (!matched && promotedItems.length > 0) {
         showStatus("Back items moved forward!");
+      }
+
+      if (Object.keys(pendingAnimations).length > 0) {
+        if (skipMeasure) {
+          setLandingMap((prev) => ({ ...prev, ...pendingAnimations }));
+        } else {
+          triggerLandingAnimations(pendingAnimations);
+        }
       }
 
       finalizeBoardAfterMutation(nextShelves, updatedScore, updatedCombo);
@@ -888,6 +979,7 @@ export function GameViewport({
       score,
       shelves,
       showStatus,
+      triggerLandingAnimations,
     ]
   );
 
@@ -954,9 +1046,17 @@ export function GameViewport({
         }
       }
 
-      pruneAndAdvanceShelves(nextShelves);
+      const promotedItems = pruneAndAdvanceShelves(nextShelves);
       const earned = 350 + combo * 50;
       const entry = ITEM_CATALOG.find((t) => t.type === targetType);
+
+      if (promotedItems.length > 0) {
+        const promoMap: Record<string, LandingVector> = {};
+        for (const p of promotedItems) {
+          promoMap[p.id] = { dx: 0, dy: -14, scale: 0.88, isBackAdvance: true };
+        }
+        triggerLandingAnimations(promoMap);
+      }
 
       setHistory([]);
       setSelectedSlot(null);
@@ -1006,9 +1106,17 @@ export function GameViewport({
         }
       }
 
-      pruneAndAdvanceShelves(nextShelves);
+      const promotedItems = pruneAndAdvanceShelves(nextShelves);
       const setsCleared = Math.max(1, Math.round(removedCount / 3));
       const earned = setsCleared * 300 + combo * 50;
+
+      if (promotedItems.length > 0) {
+        const promoMap: Record<string, LandingVector> = {};
+        for (const p of promotedItems) {
+          promoMap[p.id] = { dx: 0, dy: -14, scale: 0.88, isBackAdvance: true };
+        }
+        triggerLandingAnimations(promoMap);
+      }
 
       setHistory([]);
       setSelectedSlot(null);
@@ -1029,6 +1137,7 @@ export function GameViewport({
       score,
       shelves,
       showStatus,
+      triggerLandingAnimations,
     ]
   );
 
@@ -1038,6 +1147,22 @@ export function GameViewport({
       const itemB = shelves[second.shelfIdx]?.front[second.slotIdx];
       if (!itemA || !itemB) return;
       if (!onUsePowerUp("swap")) return;
+
+      const swapAnimations: Record<string, LandingVector> = {};
+      const elA = document.querySelector(
+        `[data-front-slot="${first.shelfIdx}:${first.slotIdx}"]`
+      );
+      const elB = document.querySelector(
+        `[data-front-slot="${second.shelfIdx}:${second.slotIdx}"]`
+      );
+      if (elA && elB) {
+        const rA = elA.getBoundingClientRect();
+        const rB = elB.getBoundingClientRect();
+        const dxAB = rA.left + rA.width / 2 - (rB.left + rB.width / 2);
+        const dyAB = rA.top + rA.height / 2 - (rB.top + rB.height / 2);
+        swapAnimations[itemA.id] = { dx: dxAB, dy: dyAB, scale: 1.06 };
+        swapAnimations[itemB.id] = { dx: -dxAB, dy: -dyAB, scale: 1.06 };
+      }
 
       const nextShelves = cloneShelves(shelves);
       nextShelves[first.shelfIdx].front[first.slotIdx] = { ...itemB };
@@ -1051,6 +1176,9 @@ export function GameViewport({
       for (const sIdx of checkIndices) {
         if (isRowTripleMatched(nextShelves[sIdx].front)) {
           matchedShelves++;
+          for (const cleared of nextShelves[sIdx].front) {
+            if (cleared) delete swapAnimations[cleared.id];
+          }
           nextShelves[sIdx].front = [null, null, null];
           const earned = 300 + updatedCombo * 50;
           updatedScore += earned;
@@ -1068,7 +1196,14 @@ export function GameViewport({
         showStatus(`Swap matched ${matchedShelves} shelf! +${updatedScore - score} pts`);
       }
 
-      pruneAndAdvanceShelves(nextShelves);
+      const promotedItems = pruneAndAdvanceShelves(nextShelves);
+      for (const p of promotedItems) {
+        swapAnimations[p.id] = { dx: 0, dy: -14, scale: 0.88, isBackAdvance: true };
+      }
+      if (Object.keys(swapAnimations).length > 0) {
+        triggerLandingAnimations(swapAnimations);
+      }
+
       setHistory([]);
       setSelectedSlot(null);
       setActivePowerUp(null);
@@ -1085,6 +1220,7 @@ export function GameViewport({
       score,
       shelves,
       showStatus,
+      triggerLandingAnimations,
     ]
   );
 
@@ -1140,7 +1276,6 @@ export function GameViewport({
 
       // Tapping an empty slot while an item is selected moves the item there
       if (selectedSlot) {
-        setRecentLanding(null);
         moveItem(selectedSlot.shelfIdx, selectedSlot.slotIdx, shelfIdx, slotIdx);
       }
     },
@@ -1167,32 +1302,80 @@ export function GameViewport({
   useEffect(() => {
     if (!isPointerTracking) return;
 
-    const findEmptySlotAt = (clientX: number, clientY: number): SelectedSlot | null => {
-      const elements = document.elementsFromPoint(clientX, clientY);
-      for (const el of elements) {
-        const attr = el.getAttribute("data-empty-slot");
-        if (attr && attr.includes(":")) {
-          const [sStr, slotStr] = attr.split(":");
-          const shelfIdx = Number(sStr);
-          const slotIdx = Number(slotStr);
-          if (!Number.isNaN(shelfIdx) && !Number.isNaN(slotIdx)) {
-            return { shelfIdx, slotIdx };
+    const findCachedEmptySlot = (
+      clientX: number,
+      clientY: number,
+      touchOffsetY: number
+    ): CachedSlotRect | null => {
+      const rects = cachedEmptyRectsRef.current;
+      if (rects.length === 0) return null;
+
+      const hitTestPoint = (px: number, py: number, pad: number): CachedSlotRect | null => {
+        let best: CachedSlotRect | null = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (
+            px >= r.left - pad &&
+            px <= r.right + pad &&
+            py >= r.top - pad &&
+            py <= r.bottom + pad
+          ) {
+            const d = (px - r.cx) * (px - r.cx) + (py - r.cy) * (py - r.cy);
+            if (d < bestDist) {
+              bestDist = d;
+              best = r;
+            }
           }
         }
+        return best;
+      };
+
+      // Check finger/cursor point first, then lifted visual icon center on touch tablets
+      const direct = hitTestPoint(clientX, clientY, 8);
+      if (direct) return direct;
+      if (touchOffsetY !== 0) {
+        return hitTestPoint(clientX, clientY + touchOffsetY * 0.65, 10);
       }
       return null;
     };
 
-    const computeLandingOffset = (selector: string, clientX: number, clientY: number) => {
-      const el = document.querySelector(selector);
-      if (!el) return { dx: 0, dy: 0 };
-      const rect = el.getBoundingClientRect();
-      const targetCenterX = rect.left + rect.width / 2;
-      const targetCenterY = rect.bottom - rect.height * 0.45;
-      return {
-        dx: clientX - targetCenterX,
-        dy: clientY - targetCenterY,
-      };
+    const cacheBoardSlotRects = (fromShelfIdx: number, fromSlotIdx: number) => {
+      const rects: CachedSlotRect[] = [];
+      const nodes = document.querySelectorAll<HTMLElement>("[data-empty-slot]");
+      nodes.forEach((node) => {
+        const attr = node.getAttribute("data-empty-slot");
+        if (!attr || !attr.includes(":")) return;
+        const [sStr, slotStr] = attr.split(":");
+        const shelfIdx = Number(sStr);
+        const slotIdx = Number(slotStr);
+        if (Number.isNaN(shelfIdx) || Number.isNaN(slotIdx)) return;
+        const r = node.getBoundingClientRect();
+        rects.push({
+          shelfIdx,
+          slotIdx,
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          cx: r.left + r.width / 2,
+          cy: r.bottom - r.height * 0.45,
+        });
+      });
+      cachedEmptyRectsRef.current = rects;
+
+      const srcEl = document.querySelector(
+        `[data-front-slot="${fromShelfIdx}:${fromSlotIdx}"]`
+      );
+      if (srcEl) {
+        const sr = srcEl.getBoundingClientRect();
+        cachedSourceCenterRef.current = {
+          cx: sr.left + sr.width / 2,
+          cy: sr.bottom - sr.height * 0.45,
+        };
+      } else {
+        cachedSourceCenterRef.current = null;
+      }
     };
 
     const handlePointerMove = (ev: PointerEvent) => {
@@ -1201,12 +1384,13 @@ export function GameViewport({
 
       if (!draft.hasDragged) {
         const dist = Math.hypot(ev.clientX - draft.startX, ev.clientY - draft.startY);
-        if (dist > 8 && activePowerUpRef.current === null) {
+        if (dist > 6 && activePowerUpRef.current === null) {
           draft.hasDragged = true;
+          cacheBoardSlotRects(draft.shelfIdx, draft.slotIdx);
           setSelectedSlot(null);
-          setRecentLanding(null);
+          clearLandingAnimations();
           dragX.set(ev.clientX);
-          dragY.set(ev.clientY);
+          dragY.set(ev.clientY + draft.touchOffsetY);
           setActiveDrag({
             shelfIdx: draft.shelfIdx,
             slotIdx: draft.slotIdx,
@@ -1217,12 +1401,14 @@ export function GameViewport({
 
       if (draft.hasDragged) {
         dragX.set(ev.clientX);
-        dragY.set(ev.clientY);
-        const target = findEmptySlotAt(ev.clientX, ev.clientY);
+        dragY.set(ev.clientY + draft.touchOffsetY);
+        const target = findCachedEmptySlot(ev.clientX, ev.clientY, draft.touchOffsetY);
         const key = target ? `${target.shelfIdx}:${target.slotIdx}` : null;
         if (key !== dragOverKeyRef.current) {
           dragOverKeyRef.current = key;
-          setDragOverSlot(target);
+          setDragOverSlot(
+            target ? { shelfIdx: target.shelfIdx, slotIdx: target.slotIdx } : null
+          );
         }
       }
     };
@@ -1235,44 +1421,63 @@ export function GameViewport({
       setDragOverSlot(null);
 
       if (!draft) {
+        cachedEmptyRectsRef.current = [];
+        cachedSourceCenterRef.current = null;
         setActiveDrag(null);
         return;
       }
 
       if (draft.hasDragged) {
-        const target = cancelled ? null : findEmptySlotAt(ev.clientX, ev.clientY);
+        const visualX = ev.clientX;
+        const visualY = ev.clientY + draft.touchOffsetY;
+        const target = cancelled
+          ? null
+          : findCachedEmptySlot(ev.clientX, ev.clientY, draft.touchOffsetY);
+        const sourceCenter = cachedSourceCenterRef.current;
+        cachedEmptyRectsRef.current = [];
+        cachedSourceCenterRef.current = null;
+
         if (target) {
-          const { dx, dy } = computeLandingOffset(
-            `[data-empty-slot="${target.shelfIdx}:${target.slotIdx}"]`,
-            ev.clientX,
-            ev.clientY
-          );
-          triggerLandingOffset(draft.item.id, dx, dy);
+          triggerLandingAnimations({
+            [draft.item.id]: {
+              dx: visualX - target.cx,
+              dy: visualY - target.cy,
+              scale: 1.12,
+            },
+          });
           setActiveDrag(null);
           moveItemRef.current(
             draft.shelfIdx,
             draft.slotIdx,
             target.shelfIdx,
-            target.slotIdx
+            target.slotIdx,
+            true
           );
         } else {
-          const { dx, dy } = computeLandingOffset(
-            `[data-front-slot="${draft.shelfIdx}:${draft.slotIdx}"]`,
-            ev.clientX,
-            ev.clientY
-          );
-          triggerLandingOffset(draft.item.id, dx, dy);
+          if (sourceCenter) {
+            triggerLandingAnimations({
+              [draft.item.id]: {
+                dx: visualX - sourceCenter.cx,
+                dy: visualY - sourceCenter.cy,
+                scale: 1.12,
+              },
+            });
+          }
           setActiveDrag(null);
         }
-      } else if (!cancelled) {
-        handleSlotTapRef.current(draft.shelfIdx, draft.slotIdx);
+      } else {
+        cachedEmptyRectsRef.current = [];
+        cachedSourceCenterRef.current = null;
+        if (!cancelled) {
+          handleSlotTapRef.current(draft.shelfIdx, draft.slotIdx);
+        }
       }
     };
 
     const onUp = (ev: PointerEvent) => finishPointer(ev, false);
     const onCancel = (ev: PointerEvent) => finishPointer(ev, true);
 
-    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointermove", handlePointerMove, { passive: true });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
 
@@ -1281,34 +1486,39 @@ export function GameViewport({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
     };
-  }, [dragX, dragY, isPointerTracking, triggerLandingOffset]);
+  }, [clearLandingAnimations, dragX, dragY, isPointerTracking, triggerLandingAnimations]);
 
-  const handleItemPointerDown = (
-    e: React.PointerEvent<HTMLButtonElement>,
-    shelfIdx: number,
-    slotIdx: number,
-    item: GameItem
-  ) => {
-    if (gameState !== "playing") return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+  const handleItemPointerDown = useCallback(
+    (
+      e: React.PointerEvent<HTMLButtonElement>,
+      shelfIdx: number,
+      slotIdx: number,
+      item: GameItem
+    ) => {
+      if (gameState !== "playing") return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
 
-    pointerDraftRef.current = {
-      shelfIdx,
-      slotIdx,
-      item,
-      startX: e.clientX,
-      startY: e.clientY,
-      hasDragged: false,
-    };
-    dragX.set(e.clientX);
-    dragY.set(e.clientY);
-    setIsPointerTracking(true);
-  };
+      const touchOffsetY = e.pointerType === "touch" ? -28 : 0;
+      pointerDraftRef.current = {
+        shelfIdx,
+        slotIdx,
+        item,
+        startX: e.clientX,
+        startY: e.clientY,
+        touchOffsetY,
+        hasDragged: false,
+      };
+      dragX.set(e.clientX);
+      dragY.set(e.clientY + touchOffsetY);
+      setIsPointerTracking(true);
+    },
+    [dragX, dragY, gameState]
+  );
 
   const handleUndo = () => {
     if (history.length === 0) return;
     cancelActiveDrag();
-    setRecentLanding(null);
+    clearLandingAnimations();
     const lastState = history[history.length - 1];
     setShelves(lastState.shelves);
     setScore(lastState.score);
@@ -1325,7 +1535,7 @@ export function GameViewport({
   const handleShuffle = () => {
     if (gameState !== "playing") return;
     cancelActiveDrag();
-    setRecentLanding(null);
+    clearLandingAnimations();
     const allItems: GameItem[] = [];
     shelves.forEach((shelf) => {
       shelf.front.forEach((item) => {
@@ -1487,10 +1697,23 @@ export function GameViewport({
   );
 
   // Organize shelves into 3 wooden cabinet columns matching the reference design
-  const columns: { shelf: ShelfCubby; shelfIdx: number }[][] = [[], [], []];
-  shelves.forEach((shelf, shelfIdx) => {
-    columns[shelfIdx % 3].push({ shelf, shelfIdx });
-  });
+  const columns = useMemo(() => {
+    const cols: { shelf: ShelfCubby; shelfIdx: number }[][] = [[], [], []];
+    shelves.forEach((shelf, shelfIdx) => {
+      cols[shelfIdx % 3].push({ shelf, shelfIdx });
+    });
+    return cols;
+  }, [shelves]);
+
+  const rowCount = Math.ceil(shelves.length / 3);
+  const cubbySizePreset =
+    rowCount <= 2
+      ? CUBBY_PRESETS.large
+      : rowCount === 3
+      ? CUBBY_PRESETS.standard
+      : CUBBY_PRESETS.compact;
+
+  const emptyLandingMap = useMemo<Record<string, LandingVector>>(() => ({}), []);
 
   return (
     <div
@@ -1501,15 +1724,17 @@ export function GameViewport({
           : "w-full max-w-6xl mx-auto rounded-2xl"
       }`}
     >
+      <GoodsSvgDefs />
+
       {/* Challenge & Mode Switcher Bar */}
-      <div className="bg-[#121647]/95 px-4 sm:px-6 py-3 border-b border-white/10 flex flex-wrap items-center justify-between gap-2.5 z-20">
-        <div className="flex items-center flex-wrap gap-2">
+      <div className="bg-[#121647] px-3 sm:px-5 py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 z-20">
+        <div className="flex items-center flex-wrap gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => loadClassicLevel(level, 0)}
-            className={`min-h-11 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer active:scale-95 touch-manipulation ${
+            className={`min-h-11 px-3 sm:px-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 touch-manipulation ${
               mode === "classic"
-                ? "bg-gradient-to-r from-[#ff4757] to-[#ff6b81] text-white shadow-lg shadow-red-500/25"
+                ? "bg-gradient-to-r from-[#ff4757] to-[#ff6b81] text-white shadow-md shadow-red-500/25"
                 : "bg-indigo-950/90 text-indigo-100 hover:bg-indigo-900 hover:text-white border border-white/10"
             }`}
           >
@@ -1520,9 +1745,9 @@ export function GameViewport({
           <button
             type="button"
             onClick={() => startDailyChallenge(0)}
-            className={`min-h-11 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer active:scale-95 touch-manipulation ${
+            className={`min-h-11 px-3 sm:px-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 touch-manipulation ${
               mode === "daily"
-                ? "bg-gradient-to-r from-sky-500 to-blue-600 text-white shadow-lg shadow-sky-500/25"
+                ? "bg-gradient-to-r from-sky-500 to-blue-600 text-white shadow-md shadow-sky-500/25"
                 : "bg-indigo-950/90 text-indigo-100 hover:bg-indigo-900 hover:text-white border border-white/10"
             }`}
           >
@@ -1549,9 +1774,9 @@ export function GameViewport({
           <button
             type="button"
             onClick={() => startWeeklyChallenge(0)}
-            className={`min-h-11 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer active:scale-95 touch-manipulation ${
+            className={`min-h-11 px-3 sm:px-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 touch-manipulation ${
               mode === "weekly"
-                ? "bg-gradient-to-r from-violet-500 to-purple-600 text-white shadow-lg shadow-purple-500/25"
+                ? "bg-gradient-to-r from-violet-500 to-purple-600 text-white shadow-md shadow-purple-500/25"
                 : "bg-indigo-950/90 text-indigo-100 hover:bg-indigo-900 hover:text-white border border-white/10"
             }`}
           >
@@ -1578,9 +1803,9 @@ export function GameViewport({
           <button
             type="button"
             onClick={() => startTimedChallenge(timedRound, 0)}
-            className={`min-h-11 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer active:scale-95 touch-manipulation ${
+            className={`min-h-11 px-3 sm:px-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 touch-manipulation ${
               mode === "timed"
-                ? "bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow-lg shadow-emerald-500/25"
+                ? "bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow-md shadow-emerald-500/25"
                 : "bg-indigo-950/90 text-indigo-100 hover:bg-indigo-900 hover:text-white border border-white/10"
             }`}
           >
@@ -1592,9 +1817,9 @@ export function GameViewport({
         <button
           type="button"
           onClick={() => setGeneratorOpen(true)}
-          className={`min-h-11 px-4 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer active:scale-95 touch-manipulation ${
+          className={`min-h-11 px-3 sm:px-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 touch-manipulation ${
             mode === "custom"
-              ? "bg-gradient-to-r from-amber-500 to-orange-600 text-white shadow-lg shadow-amber-500/25"
+              ? "bg-gradient-to-r from-amber-500 to-orange-600 text-white shadow-md shadow-amber-500/25"
               : "bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30"
           }`}
         >
@@ -1603,27 +1828,29 @@ export function GameViewport({
         </button>
       </div>
 
-      {/* Game Top HUD Bar (Fixed single-row height on desktop/tablet to prevent vertical jumps) */}
-      <div className="bg-[#151a54]/90 backdrop-blur-md px-4 sm:px-6 py-2.5 min-h-[64px] flex flex-wrap items-center justify-between gap-2.5 border-b border-white/10 z-20">
-        <div className="flex items-center flex-wrap gap-2 sm:gap-2.5">
+      {/* Game Top HUD Bar */}
+      <div className="bg-[#151a54] px-3 sm:px-5 py-2 min-h-[56px] flex flex-wrap items-center justify-between gap-2 border-b border-white/10 z-20">
+        <div className="flex items-center flex-wrap gap-2">
           {mode === "classic" ? (
-            <div className="flex items-center gap-1 bg-gradient-to-r from-red-500/25 to-orange-500/25 border border-red-400/35 px-2 py-1 rounded-full min-h-11">
+            <div className="flex items-center gap-1 bg-gradient-to-r from-red-500/25 to-orange-500/25 border border-red-400/35 px-2 py-0.5 rounded-full min-h-11">
               <button
                 type="button"
                 onClick={() => loadClassicLevel(level - 1, 0)}
                 disabled={level <= 1}
-                className="size-8 rounded-full hover:bg-white/15 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed flex items-center justify-center touch-manipulation"
+                className="size-9 rounded-full hover:bg-white/15 disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed flex items-center justify-center touch-manipulation"
                 title="Previous Level"
                 aria-label="Previous Level"
               >
                 <ChevronLeft className="size-4 text-amber-300" />
               </button>
               <Trophy className="size-4 text-amber-400" />
-              <span className="text-sm font-bold text-amber-200 px-1">{challengeLabel}</span>
+              <span className="text-xs sm:text-sm font-bold text-amber-200 px-1">
+                {challengeLabel}
+              </span>
               <button
                 type="button"
                 onClick={() => loadClassicLevel(level + 1, 0)}
-                className="size-8 rounded-full hover:bg-white/15 cursor-pointer flex items-center justify-center touch-manipulation"
+                className="size-9 rounded-full hover:bg-white/15 cursor-pointer flex items-center justify-center touch-manipulation"
                 title="Next Level"
                 aria-label="Next Level"
               >
@@ -1631,18 +1858,18 @@ export function GameViewport({
               </button>
             </div>
           ) : (
-            <div className="flex items-center gap-2 bg-white/10 border border-white/15 px-4 min-h-11 rounded-full">
+            <div className="flex items-center gap-2 bg-white/10 border border-white/15 px-3.5 min-h-11 rounded-full">
               {mode === "daily" && <Calendar className="size-4 text-sky-400" />}
               {mode === "weekly" && <CalendarDays className="size-4 text-violet-400" />}
               {mode === "timed" && <Timer className="size-4 text-emerald-400" />}
               {mode === "custom" && <Wand2 className="size-4 text-amber-400" />}
-              <span className="text-sm font-bold text-white">{challengeLabel}</span>
+              <span className="text-xs sm:text-sm font-bold text-white">{challengeLabel}</span>
             </div>
           )}
 
           {mode === "timed" && (
             <div
-              className={`flex items-center gap-2 px-4 min-h-11 rounded-full border text-sm font-black tabular-nums ${
+              className={`flex items-center gap-1.5 px-3.5 min-h-11 rounded-full border text-sm font-black tabular-nums ${
                 timeLeft <= 10
                   ? "bg-red-500/30 border-red-400 text-red-200 animate-pulse"
                   : timeLeft <= 25
@@ -1656,20 +1883,20 @@ export function GameViewport({
             </div>
           )}
 
-          <div className="flex items-center gap-2 bg-white/10 border border-white/10 px-4 min-h-11 rounded-full">
+          <div className="flex items-center gap-1.5 bg-white/10 border border-white/10 px-3.5 min-h-11 rounded-full">
             <Sparkles className="size-4 text-amber-300" />
-            <span className="text-sm font-bold text-amber-100 tabular-nums">
+            <span className="text-xs sm:text-sm font-bold text-amber-100 tabular-nums">
               Score: {score.toLocaleString("en-US")}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={handleHint}
             disabled={gameState !== "playing" || totalRemainingItems === 0}
-            className="min-h-11 px-3.5 rounded-xl bg-amber-500/25 border border-amber-400/40 hover:bg-amber-500/35 text-amber-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 cursor-pointer flex items-center gap-1.5 text-xs font-bold touch-manipulation"
+            className="min-h-11 px-3 rounded-xl bg-amber-500/25 border border-amber-400/40 hover:bg-amber-500/35 text-amber-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors active:scale-95 cursor-pointer flex items-center gap-1.5 text-xs font-bold touch-manipulation"
             title="Show Hint"
           >
             <Lightbulb className="size-4" />
@@ -1725,30 +1952,9 @@ export function GameViewport({
       </div>
 
       {/* Main 3D Wooden Cabinet Arena */}
-      <div className="flex-1 px-3 sm:px-6 py-3 sm:py-4 flex flex-col justify-start min-h-[540px] sm:min-h-[590px] relative overflow-y-auto bg-gradient-to-b from-[#252e8f] via-[#20277a] to-[#192066]">
-        {/* Subtle Geometric Wallpaper Pattern */}
-        <svg
-          className="absolute inset-0 w-full h-full opacity-25 pointer-events-none"
-          aria-hidden="true"
-        >
-          <defs>
-            <pattern
-              id="shelf-backdrop-pattern"
-              width="72"
-              height="72"
-              patternUnits="userSpaceOnUse"
-            >
-              <polygon points="10,10 26,18 10,26" fill="#141a56" />
-              <polygon points="56,14 40,22 56,30" fill="#141a56" />
-              <polygon points="34,42 48,50 34,58" fill="#141a56" />
-              <polygon points="64,46 52,56 64,64" fill="#141a56" />
-            </pattern>
-          </defs>
-          <rect width="100%" height="100%" fill="url(#shelf-backdrop-pattern)" />
-        </svg>
-
-        {/* Fixed-Height Status & Instruction Bar (Strictly h-10 so board NEVER jumps vertically) */}
-        <div className="relative z-20 h-10 shrink-0 flex items-center justify-between gap-3 mb-2 px-1">
+      <div className="flex-1 px-2 sm:px-5 py-2 sm:py-3 flex flex-col justify-start min-h-[420px] sm:min-h-[480px] relative overflow-y-auto overscroll-contain bg-[radial-gradient(circle_at_top,#2a349c_0%,#1f2678_55%,#181e60_100%)]">
+        {/* Fixed-Height Status & Instruction Bar */}
+        <div className="relative z-20 h-9 shrink-0 flex items-center justify-between gap-2 mb-1.5 px-1">
           <div className="min-w-0 flex-1 flex items-center gap-2">
             {activePowerUp ? (
               <div className="inline-flex items-center gap-2 bg-amber-500/25 border border-amber-300/60 rounded-lg px-3 h-8 max-w-full">
@@ -1771,7 +1977,7 @@ export function GameViewport({
                 </button>
               </div>
             ) : statusMessage ? (
-              <div className="inline-flex items-center gap-1.5 bg-emerald-500/25 border border-emerald-400/45 text-emerald-100 px-3 h-8 rounded-full text-xs font-semibold truncate max-w-full">
+              <div className="inline-flex items-center gap-1.5 bg-emerald-500/25 border border-emerald-400/45 text-emerald-100 px-3 h-7 rounded-full text-xs font-semibold truncate max-w-full">
                 <span className="truncate">{statusMessage}</span>
               </div>
             ) : (
@@ -1783,7 +1989,7 @@ export function GameViewport({
             )}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {combo > 1 && (
               <span className="inline-flex items-center gap-1 bg-gradient-to-r from-amber-500 to-red-500 text-white px-2.5 h-7 rounded-full text-xs font-black shadow-md">
                 <Flame className="size-3 fill-current" /> {combo}x
@@ -1798,310 +2004,111 @@ export function GameViewport({
           </div>
         </div>
 
-        {/* 3-Column 3D Wooden Shelf Cabinet (Larger, Fixed Top-Anchored Position) */}
-        <LayoutGroup id="goods-sorter-cabinet">
-          <div className="relative z-10 w-full max-w-5xl mx-auto pt-4 sm:pt-5 pb-2">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-y-6 md:gap-y-0 md:gap-x-0 items-start">
-              {columns.map((colCubbies, colIdx) => {
-                const isCenterColumn = colIdx === 1;
-                return (
-                  <div
-                    key={colIdx}
-                    className={`relative flex flex-col ${
-                      isCenterColumn ? "md:-translate-y-4 z-10" : "z-0"
-                    }`}
-                  >
-                    {/* Top Wooden Cornice Molding */}
-                    <div className="h-4 sm:h-5 rounded-t-md bg-gradient-to-b from-[#fbb468] via-[#ec913f] to-[#c76b22] border-t border-x border-[#ffd7a1]/60 shadow-md relative">
-                      <div className="absolute inset-x-0 bottom-0 h-1 bg-[#994a12]/50" />
-                    </div>
-
-                    {/* Outer Cabinet Frame */}
-                    <div className="bg-[#d67b2e] px-2 sm:px-3 pb-2.5 shadow-[0_14px_28px_rgba(8,10,40,0.65)] border-x border-[#b05819] flex flex-col">
-                      {colCubbies.map(({ shelf, shelfIdx }) => {
-                        const frontBackLayer = shelf.backLayers[0] ?? null;
-                        const isJustMatched = matchedShelfId === shelf.id;
-                        const isShelfCleared =
-                          shelf.front.every((s) => s === null) &&
-                          shelf.backLayers.length === 0;
-
-                        return (
-                          <div key={shelf.id} className="relative flex flex-col">
-                            {/* Recessed 3D Wooden Cubby Box (No overflow-hidden on outer wrapper so gliding items never clip) */}
-                            <div className="relative h-[124px] sm:h-[138px] md:h-[146px] px-1.5 sm:px-2.5 pt-2 pb-1 flex items-end justify-between gap-1 border-x border-[#9f5018]/70">
-                              {/* Inner Wood Shadow Backdrop */}
-                              <div
-                                className={`absolute inset-0 overflow-hidden pointer-events-none transition-colors duration-300 ${
-                                  isJustMatched
-                                    ? "bg-gradient-to-b from-emerald-900 via-amber-800 to-emerald-950"
-                                    : "bg-gradient-to-b from-[#5c2c0e] via-[#7c3e17] to-[#633010]"
-                                } shadow-[inset_0_10px_18px_rgba(24,8,0,0.75),inset_4px_0_10px_rgba(24,8,0,0.45),inset_-4px_0_10px_rgba(24,8,0,0.45)]`}
-                                aria-hidden="true"
-                              />
-
-                              {/* Back-layer depth indicator */}
-                              {shelf.backLayers.length > 0 && (
-                                <div
-                                  className="absolute top-1.5 right-1.5 z-20 px-1.5 py-0.5 rounded bg-black/55 border border-amber-300/30 text-[10px] font-bold text-amber-200 flex items-center gap-1 pointer-events-none"
-                                  title={`${shelf.backLayers.length} hidden row(s) behind front items`}
-                                >
-                                  <Layers className="size-2.5" />
-                                  <span>+{shelf.backLayers.length}</span>
-                                </div>
-                              )}
-
-                              {/* Back Row Layer (darkened silhouette behind front items) */}
-                              {frontBackLayer && (
-                                <div
-                                  className="absolute inset-x-1.5 sm:inset-x-2.5 bottom-3 grid grid-cols-3 gap-1 pointer-events-none z-0"
-                                  aria-hidden="true"
-                                >
-                                  {frontBackLayer.map((backItem, bSlotIdx) => (
-                                    <div
-                                      key={bSlotIdx}
-                                      className="flex items-end justify-center -translate-y-3 sm:-translate-y-4 scale-90 opacity-95"
-                                    >
-                                      {backItem ? (
-                                        <motion.div
-                                          layoutId={backItem.id}
-                                          layout="position"
-                                          initial={false}
-                                          transition={{
-                                            layout: {
-                                              type: "spring",
-                                              stiffness: 380,
-                                              damping: 32,
-                                              mass: 0.85,
-                                            },
-                                          }}
-                                          className="will-change-transform"
-                                        >
-                                          <GoodsArtwork
-                                            type={backItem.type}
-                                            isBackLayer
-                                            className="w-14 h-17 sm:w-16 sm:h-20"
-                                          />
-                                        </motion.div>
-                                      ) : null}
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-
-                              {/* Front Row (3 Fixed-Size Interactive Slots) */}
-                              <div className="relative z-10 w-full grid grid-cols-3 gap-1 items-end">
-                                {shelf.front.map((item, slotIdx) => {
-                                  const isSelected =
-                                    selectedSlot?.shelfIdx === shelfIdx &&
-                                    selectedSlot?.slotIdx === slotIdx;
-                                  const isSwapFirst =
-                                    swapFirstSlot?.shelfIdx === shelfIdx &&
-                                    swapFirstSlot?.slotIdx === slotIdx;
-                                  const isHintSource =
-                                    hintMove?.fromShelf === shelfIdx &&
-                                    hintMove?.fromSlot === slotIdx;
-                                  const isHintTarget =
-                                    hintMove?.toShelf === shelfIdx &&
-                                    hintMove?.toSlot === slotIdx;
-                                  const isDragTarget =
-                                    dragOverSlot?.shelfIdx === shelfIdx &&
-                                    dragOverSlot?.slotIdx === slotIdx;
-                                  const isBeingDragged =
-                                    activeDrag?.shelfIdx === shelfIdx &&
-                                    activeDrag?.slotIdx === slotIdx;
-
-                                  if (item) {
-                                    const isJustLanded =
-                                      recentLanding?.itemId === item.id;
-                                    return (
-                                      <button
-                                        key={`slot-${shelfIdx}-${slotIdx}`}
-                                        type="button"
-                                        data-front-slot={`${shelfIdx}:${slotIdx}`}
-                                        onPointerDown={(e) =>
-                                          handleItemPointerDown(e, shelfIdx, slotIdx, item)
-                                        }
-                                        onClick={(e) => {
-                                          if (e.detail === 0) {
-                                            handleSlotTap(shelfIdx, slotIdx);
-                                          }
-                                        }}
-                                        className={`relative h-[96px] sm:h-[108px] md:h-[116px] flex flex-col items-center justify-end pb-0.5 rounded-xl border-2 cursor-grab active:cursor-grabbing touch-none focus:outline-none transition-colors duration-150 ${
-                                          isSwapFirst
-                                            ? "border-violet-300 bg-violet-400/20"
-                                            : isSelected
-                                            ? "border-amber-300 bg-amber-300/15"
-                                            : isHintSource
-                                            ? "border-emerald-400 bg-emerald-400/15"
-                                            : activePowerUp === "mallet"
-                                            ? "border-transparent hover:border-amber-300/80"
-                                            : "border-transparent"
-                                        }`}
-                                        title={`${item.name} — tap or drag to move`}
-                                        aria-label={`${item.name} on shelf ${shelfIdx + 1}, slot ${slotIdx + 1}`}
-                                      >
-                                        {!isBeingDragged ? (
-                                          <motion.div
-                                            layoutId={isJustLanded ? undefined : item.id}
-                                            layout={isJustLanded ? undefined : "position"}
-                                            initial={
-                                              isJustLanded
-                                                ? {
-                                                    x: recentLanding.dx,
-                                                    y: recentLanding.dy,
-                                                    scale: 1.12,
-                                                  }
-                                                : false
-                                            }
-                                            animate={{
-                                              x: 0,
-                                              y: isSelected || isSwapFirst ? -10 : 0,
-                                              scale:
-                                                isSelected || isSwapFirst
-                                                  ? 1.09
-                                                  : isHintSource
-                                                  ? 1.05
-                                                  : 1,
-                                            }}
-                                            whileHover={
-                                              gameState === "playing" && !isSelected
-                                                ? { y: -4, scale: 1.04 }
-                                                : undefined
-                                            }
-                                            transition={{
-                                              layout: {
-                                                type: "spring",
-                                                stiffness: 360,
-                                                damping: 30,
-                                                mass: 0.72,
-                                              },
-                                              x: {
-                                                type: "spring",
-                                                stiffness: 420,
-                                                damping: 32,
-                                                mass: 0.7,
-                                              },
-                                              y: {
-                                                type: "spring",
-                                                stiffness: 440,
-                                                damping: 30,
-                                              },
-                                              scale: {
-                                                type: "spring",
-                                                stiffness: 440,
-                                                damping: 30,
-                                              },
-                                            }}
-                                            className="will-change-transform pointer-events-none relative z-30"
-                                          >
-                                            <GoodsArtwork
-                                              type={item.type}
-                                              className="w-16 h-20 sm:w-18 sm:h-22 md:w-20 md:h-24"
-                                            />
-                                          </motion.div>
-                                        ) : (
-                                          <div className="w-16 h-20 sm:w-18 sm:h-22 opacity-0 pointer-events-none" />
-                                        )}
-                                      </button>
-                                    );
-                                  }
-
-                                  // Empty Slot (Fixed-Height Tap & Drop Target)
-                                  return (
-                                    <button
-                                      key={`empty-${shelfIdx}-${slotIdx}`}
-                                      type="button"
-                                      data-empty-slot={`${shelfIdx}:${slotIdx}`}
-                                      onClick={() => handleSlotTap(shelfIdx, slotIdx)}
-                                      className={`h-[96px] sm:h-[108px] md:h-[116px] rounded-xl border-2 flex items-center justify-center transition-colors duration-150 touch-manipulation ${
-                                        isHintTarget
-                                          ? "border-dashed border-emerald-400 bg-emerald-400/20 animate-pulse cursor-pointer"
-                                          : isDragTarget
-                                          ? "border-dashed border-amber-300 bg-amber-300/25 cursor-pointer"
-                                          : (selectedSlot || activeDrag) && !activePowerUp
-                                          ? "border-dashed border-amber-300/55 bg-amber-200/10 hover:bg-amber-200/20 cursor-pointer"
-                                          : "border-transparent"
-                                      }`}
-                                      aria-label={`Empty slot ${slotIdx + 1} on shelf ${shelfIdx + 1}`}
-                                      title={
-                                        selectedSlot && !activePowerUp
-                                          ? "Tap to place item here"
-                                          : isShelfCleared
-                                          ? "Shelf cleared"
-                                          : "Empty shelf slot"
-                                      }
-                                    >
-                                      {(selectedSlot || activeDrag) && !activePowerUp && (
-                                        <span
-                                          className={`size-3 rounded-full pointer-events-none transition-transform duration-150 ${
-                                            isDragTarget
-                                              ? "bg-amber-200 scale-125"
-                                              : "bg-amber-300/60"
-                                          }`}
-                                        />
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-
-                            {/* 3D Beveled Wooden Shelf Plank */}
-                            <div className="relative z-20">
-                              <div className="h-2.5 bg-gradient-to-b from-[#f8ae62] to-[#e48a3a] border-t border-[#ffd8a8]/55" />
-                              <div className="h-2.5 bg-gradient-to-b from-[#d87c2c] to-[#aa5315] shadow-[0_3px_5px_rgba(0,0,0,0.45)]" />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+        {/* 3-Column 3D Wooden Shelf Cabinet (3 columns on all tablet & split-screen sizes) */}
+        <div className="relative z-10 w-full max-w-5xl mx-auto pt-3 sm:pt-4 pb-1">
+          <div className="grid grid-cols-3 gap-x-0 items-start">
+            {columns.map((colCubbies, colIdx) => {
+              const isCenterColumn = colIdx === 1;
+              return (
+                <div
+                  key={colIdx}
+                  className={`relative flex flex-col ${
+                    isCenterColumn ? "-translate-y-2.5 sm:-translate-y-3.5 z-10" : "z-0"
+                  }`}
+                >
+                  {/* Top Wooden Cornice Molding */}
+                  <div className="h-3 sm:h-4 rounded-t-md bg-gradient-to-b from-[#fbb468] via-[#ec913f] to-[#c76b22] border-t border-x border-[#ffd7a1]/60 shadow-md relative">
+                    <div className="absolute inset-x-0 bottom-0 h-1 bg-[#994a12]/50" />
                   </div>
-                );
-              })}
-            </div>
+
+                  {/* Outer Cabinet Frame */}
+                  <div className="bg-[#d67b2e] px-1 sm:px-2.5 pb-2 shadow-[0_10px_22px_rgba(8,10,40,0.55)] border-x border-[#b05819] flex flex-col">
+                    {colCubbies.map(({ shelf, shelfIdx }) => {
+                      const shelfLandingMap: Record<string, LandingVector> = {};
+                      let hasShelfLanding = false;
+                      for (const item of shelf.front) {
+                        if (item && landingMap[item.id]) {
+                          shelfLandingMap[item.id] = landingMap[item.id];
+                          hasShelfLanding = true;
+                        }
+                      }
+
+                      return (
+                        <ShelfCubbyBox
+                          key={shelf.id}
+                          shelf={shelf}
+                          shelfIdx={shelfIdx}
+                          sizePreset={cubbySizePreset}
+                          selectedSlotIdx={
+                            selectedSlot?.shelfIdx === shelfIdx ? selectedSlot.slotIdx : null
+                          }
+                          swapFirstSlotIdx={
+                            swapFirstSlot?.shelfIdx === shelfIdx ? swapFirstSlot.slotIdx : null
+                          }
+                          hintFromSlotIdx={
+                            hintMove?.fromShelf === shelfIdx ? hintMove.fromSlot : null
+                          }
+                          hintToSlotIdx={
+                            hintMove?.toShelf === shelfIdx ? hintMove.toSlot : null
+                          }
+                          dragOverSlotIdx={
+                            dragOverSlot?.shelfIdx === shelfIdx ? dragOverSlot.slotIdx : null
+                          }
+                          draggingSlotIdx={
+                            activeDrag?.shelfIdx === shelfIdx ? activeDrag.slotIdx : null
+                          }
+                          isJustMatched={matchedShelfId === shelf.id}
+                          showDropTargets={Boolean(selectedSlot || activeDrag)}
+                          activePowerUp={activePowerUp}
+                          gameState={gameState}
+                          landingMap={hasShelfLanding ? shelfLandingMap : emptyLandingMap}
+                          onItemPointerDown={handleItemPointerDown}
+                          onSlotTap={handleSlotTap}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
           </div>
+        </div>
 
-          {/* Smooth 60fps Floating Drag Layer (centered under pointer with zero layout jitter) */}
-          {activeDrag && (
-            <motion.div
-              style={{
-                position: "fixed",
-                left: 0,
-                top: 0,
-                x: dragX,
-                y: dragY,
-                zIndex: 70,
-              }}
-              className="pointer-events-none will-change-transform"
-            >
-              <motion.div
-                initial={{ scale: 1 }}
-                animate={{ scale: 1.12 }}
-                transition={{ type: "spring", stiffness: 520, damping: 28 }}
-                className="-translate-x-1/2 -translate-y-1/2 drop-shadow-[0_16px_22px_rgba(0,0,0,0.68)]"
-              >
-                <GoodsArtwork
-                  type={activeDrag.item.type}
-                  className="w-18 h-22 sm:w-20 sm:h-24"
-                />
-              </motion.div>
-            </motion.div>
-          )}
-        </LayoutGroup>
+        {/* GPU-Composited Floating Drag Layer */}
+        {activeDrag && (
+          <motion.div
+            style={{
+              position: "fixed",
+              left: 0,
+              top: 0,
+              x: dragX,
+              y: dragY,
+              zIndex: 70,
+            }}
+            className="pointer-events-none will-change-transform"
+          >
+            <div className="-translate-x-1/2 -translate-y-1/2 scale-110">
+              <GoodsArtwork
+                type={activeDrag.item.type}
+                className={cubbySizePreset.frontArt}
+              />
+            </div>
+          </motion.div>
+        )}
 
-        {/* Special Power-Ups Dock */}
-        <div className="relative z-10 mt-3 max-w-4xl w-full mx-auto bg-[#13184c]/90 backdrop-blur-md border border-white/15 rounded-2xl p-2.5 sm:p-3 shadow-xl">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-amber-200 flex items-center gap-1.5">
+        {/* Special Power-Ups Dock (Compact 3-column bar optimized for Android tablets) */}
+        <div className="relative z-10 mt-2 max-w-4xl w-full mx-auto bg-[#13184c] border border-white/15 rounded-2xl p-2 sm:p-2.5 shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 px-1">
+            <span className="text-[11px] sm:text-xs font-extrabold uppercase tracking-wider text-amber-200 flex items-center gap-1.5">
               <Sparkles className="size-3.5 text-amber-400" />
               Special Power-Ups
             </span>
-            <span className="text-[11px] text-indigo-200/80">
+            <span className="hidden sm:inline text-[11px] text-indigo-200/80">
               Earned at Level 2, 3, 4, 6+ &amp; Daily / Weekly wins
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-3 gap-1.5 sm:gap-2.5">
             <button
               type="button"
               onClick={() => handleTogglePowerUp("mallet")}
@@ -2110,27 +2117,29 @@ export function GameViewport({
                 totalRemainingItems === 0 ||
                 (powerUps.mallet <= 0 && activePowerUp !== "mallet")
               }
-              className={`min-h-12 px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
+              className={`min-h-11 px-2 sm:px-3 py-1.5 rounded-xl border flex items-center justify-between gap-1.5 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
                 activePowerUp === "mallet"
                   ? "bg-amber-500 text-black border-amber-300 shadow-lg shadow-amber-500/30"
                   : "bg-amber-500/15 border-amber-400/35 text-amber-100 hover:bg-amber-500/25"
               }`}
               title="Tap an item to clear all identical goods across every shelf"
             >
-              <div className="flex items-center gap-2 text-left">
+              <div className="flex items-center gap-1.5 sm:gap-2 text-left min-w-0">
                 <div
-                  className={`size-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  className={`size-7 sm:size-8 rounded-lg flex items-center justify-center shrink-0 ${
                     activePowerUp === "mallet"
                       ? "bg-black/15 text-black"
                       : "bg-amber-400/20 text-amber-300"
                   }`}
                 >
-                  <Hammer className="size-4" />
+                  <Hammer className="size-3.5 sm:size-4" />
                 </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black leading-tight">Mallet</div>
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-black leading-tight truncate">
+                    Mallet
+                  </div>
                   <div
-                    className={`text-[10px] leading-tight ${
+                    className={`hidden sm:block text-[10px] leading-tight truncate ${
                       activePowerUp === "mallet" ? "text-black/75" : "text-amber-200/75"
                     }`}
                   >
@@ -2139,7 +2148,7 @@ export function GameViewport({
                 </div>
               </div>
               <span
-                className={`px-2 py-0.5 rounded-full text-xs font-black ${
+                className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[11px] sm:text-xs font-black shrink-0 ${
                   activePowerUp === "mallet"
                     ? "bg-black/20 text-black"
                     : "bg-black/35 text-amber-300"
@@ -2157,21 +2166,23 @@ export function GameViewport({
                 totalRemainingItems < 3 ||
                 powerUps.magnet <= 0
               }
-              className="min-h-12 px-3 py-1.5 rounded-xl border bg-sky-500/15 border-sky-400/35 text-sky-100 hover:bg-sky-500/25 flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
+              className="min-h-11 px-2 sm:px-3 py-1.5 rounded-xl border bg-sky-500/15 border-sky-400/35 text-sky-100 hover:bg-sky-500/25 flex items-center justify-between gap-1.5 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation"
               title="Instantly pulls and clears 3 matching goods"
             >
-              <div className="flex items-center gap-2 text-left">
-                <div className="size-8 rounded-lg bg-sky-400/20 text-sky-300 flex items-center justify-center shrink-0">
-                  <Magnet className="size-4" />
+              <div className="flex items-center gap-1.5 sm:gap-2 text-left min-w-0">
+                <div className="size-7 sm:size-8 rounded-lg bg-sky-400/20 text-sky-300 flex items-center justify-center shrink-0">
+                  <Magnet className="size-3.5 sm:size-4" />
                 </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black leading-tight">Magnet</div>
-                  <div className="text-[10px] text-sky-200/75 leading-tight">
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-black leading-tight truncate">
+                    Magnet
+                  </div>
+                  <div className="hidden sm:block text-[10px] text-sky-200/75 leading-tight truncate">
                     Auto-clear 1 trio
                   </div>
                 </div>
               </div>
-              <span className="px-2 py-0.5 rounded-full text-xs font-black bg-black/35 text-sky-300">
+              <span className="px-1.5 sm:px-2 py-0.5 rounded-full text-[11px] sm:text-xs font-black bg-black/35 text-sky-300 shrink-0">
                 ×{powerUps.magnet}
               </span>
             </button>
@@ -2184,27 +2195,29 @@ export function GameViewport({
                 totalRemainingItems < 2 ||
                 (powerUps.swap <= 0 && activePowerUp !== "swap")
               }
-              className={`min-h-12 px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
+              className={`min-h-11 px-2 sm:px-3 py-1.5 rounded-xl border flex items-center justify-between gap-1.5 transition-colors cursor-pointer active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
                 activePowerUp === "swap"
                   ? "bg-violet-500 text-white border-violet-300 shadow-lg shadow-violet-500/30"
                   : "bg-violet-500/15 border-violet-400/35 text-violet-100 hover:bg-violet-500/25"
               }`}
               title="Swap any two front items on the shelves"
             >
-              <div className="flex items-center gap-2 text-left">
+              <div className="flex items-center gap-1.5 sm:gap-2 text-left min-w-0">
                 <div
-                  className={`size-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  className={`size-7 sm:size-8 rounded-lg flex items-center justify-center shrink-0 ${
                     activePowerUp === "swap"
                       ? "bg-white/20 text-white"
                       : "bg-violet-400/20 text-violet-300"
                   }`}
                 >
-                  <ArrowLeftRight className="size-4" />
+                  <ArrowLeftRight className="size-3.5 sm:size-4" />
                 </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black leading-tight">Swap</div>
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-black leading-tight truncate">
+                    Swap
+                  </div>
                   <div
-                    className={`text-[10px] leading-tight ${
+                    className={`hidden sm:block text-[10px] leading-tight truncate ${
                       activePowerUp === "swap" ? "text-white/85" : "text-violet-200/75"
                     }`}
                   >
@@ -2213,7 +2226,7 @@ export function GameViewport({
                 </div>
               </div>
               <span
-                className={`px-2 py-0.5 rounded-full text-xs font-black ${
+                className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[11px] sm:text-xs font-black shrink-0 ${
                   activePowerUp === "swap"
                     ? "bg-black/25 text-white"
                     : "bg-black/35 text-violet-300"
@@ -2567,7 +2580,7 @@ export function GameViewport({
       </div>
 
       {/* Footer Status Bar */}
-      <div className="bg-[#121647]/95 backdrop-blur-md px-4 sm:px-6 py-2 flex items-center justify-between border-t border-white/10 text-xs text-indigo-200/80 z-20">
+      <div className="bg-[#121647] px-3 sm:px-5 py-1.5 flex items-center justify-between border-t border-white/10 text-xs text-indigo-200/80 z-20">
         <div className="flex items-center gap-3 sm:gap-4">
           <span>🎮 Goods Sorter 3D</span>
           <span className="hidden sm:inline">• Match 3 items on a shelf to clear</span>

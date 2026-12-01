@@ -122,7 +122,7 @@ export default function Home() {
         onResetProgress={handleResetProgress}
       />
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-5 py-2 sm:py-3 flex flex-col justify-start">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-2 sm:px-4 py-1.5 sm:py-2 flex flex-col justify-start">
         <GameViewport
           key={gameInstanceKey}
           soundEnabled={soundEnabled}
